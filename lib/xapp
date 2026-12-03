@@ -1,8 +1,15 @@
 #!/bin/sh
-# Temporary X server for ONE outside app (browser, Krita...). Started by vanta-shell, which has
-# handed over the screen; when the app's last window closes, X exits and Vanta takes the screen back.
+# Temporary X server for ONE outside app (browser, Krita...). Started by vanta-shell, which has handed
+# over the screen. X lives exactly as long as the app: when this script ends, X ends and Vanta takes
+# the screen back. The app's output goes to the journal (journalctl -t vanta-app).
 export GDK_SCALE=2 GDK_DPI_SCALE=0.5 QT_SCALE_FACTOR=2 XCURSOR_SIZE=48 _JAVA_OPTIONS='-Dsun.java2d.uiScale=2'
+export MOZ_ENABLE_WAYLAND=0                 # no Wayland here: keep Firefox on this X server
+R=${XDG_RUNTIME_DIR:-/tmp}
 printf 'Xft.dpi: 192\nXcursor.size: 48\n' | xrdb -merge
 xsetroot -solid '#010304' -cursor_name left_ptr
-sh -c "$1" &
-exec env VANTA_SINGLE=1 /usr/lib/vanta/wm.py
+VANTA_SINGLE=1 /usr/lib/vanta/wm.py & wm=$!
+systemd-cat -t vanta-app sh -c "$1"; echo $? > "$R/vanta-app-status"
+# Some launchers fork and exit at once (the real app keeps running): stay while it still has windows.
+sleep 1
+while kill -0 $wm 2>/dev/null && [ "$(cat "$R/vanta-wins" 2>/dev/null || echo 0)" != 0 ]; do sleep 1; done
+kill $wm 2>/dev/null

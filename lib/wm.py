@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """vanta-wm: tiny X11 window manager, used only inside the temporary X server Vanta starts for
-outside apps (VANTA_SINGLE=1: every window fills the screen; exits when the last one closes).
+outside apps (VANTA_SINGLE=1: every window fills the screen). The xapp script decides when X ends;
+this only keeps $XDG_RUNTIME_DIR/vanta-wins up to date with how many app windows are open.
 
 Super+Enter terminal · Super+Space launcher · Super+A quick settings · Super+Q close
 Super+F fullscreen · Super+Tab rotate frames · Super+1/2/3 workspaces · Super+Shift+E log out
@@ -14,12 +15,12 @@ d = display.Display(); d.set_error_handler(lambda *a: None)
 root = d.screen().root; W, H = d.screen().width_in_pixels, d.screen().height_in_pixels
 SINGLE = os.environ.get('VANTA_SINGLE') == '1'
 SLOTS, BW, FOCUS, IDLE = ([(0, 0, W, H)] if SINGLE else art.slots(W, H)), (0 if SINGLE else 2), 0x4FD6F0, 0x16343D
-seen = False
 atom = d.intern_atom
 PROTOS, DELETE, WTYPE = atom('WM_PROTOCOLS'), atom('WM_DELETE_WINDOW'), atom('_NET_WM_WINDOW_TYPE')
 DESKTOP = atom('_NET_WM_WINDOW_TYPE_DESKTOP')
 FLOAT = {atom('_NET_WM_WINDOW_TYPE_' + t) for t in ('DIALOG', 'UTILITY', 'SPLASH', 'DOCK', 'MENU', 'POPUP_MENU', 'TOOLTIP', 'NOTIFICATION')}
 WSFILE = os.path.join(os.environ.get('XDG_RUNTIME_DIR', '/tmp'), 'vanta-ws')
+WINS = os.path.join(os.environ.get('XDG_RUNTIME_DIR', '/tmp'), 'vanta-wins')
 ws, cur, full, focused, ignore = [[], [], []], 0, None, None, {}
 
 
@@ -31,12 +32,21 @@ def kind(w):
     return 'desktop' if DESKTOP in t else 'float' if t & FLOAT or w.get_wm_transient_for() else 'tile'
 
 
+def place(w, x, y, ww, hh, bw, **kw):
+    """Set a window's geometry AND tell it (ICCCM 4.1.5). If the size didn't change X sends nothing, and GTK apps
+    such as Firefox wait for that reply before they paint: that was the black screen."""
+    w.configure(x=x, y=y, width=ww, height=hh, border_width=bw, **kw)
+    w.send_event(protocol.event.ConfigureNotify(window=w, event=w, x=x, y=y, width=ww, height=hh, border_width=bw,
+                                                above_sibling=X.NONE, override=False), X.StructureNotifyMask)
+
+
 def layout():
     for i, w in enumerate(ws[cur]):
         if w == full:
-            w.configure(x=0, y=0, width=W, height=H, border_width=0, stack_mode=X.Above); continue
+            place(w, 0, 0, W, H, 0, stack_mode=X.Above); continue
         x, y, ww, hh = SLOTS[i] if i < len(SLOTS) else SLOTS[0]   # extra windows stack in the centre
-        w.configure(x=x, y=y, width=ww - 2 * BW, height=hh - 2 * BW, border_width=BW)
+        place(w, x, y, ww - 2 * BW, hh - 2 * BW, BW)
+    open(WINS, 'w').write(str(sum(map(len, ws))))
     d.flush()
 
 
@@ -107,6 +117,10 @@ for (mod, name), fn in KEYS.items():
         root.grab_key(code, mod | extra, True, X.GrabModeAsync, X.GrabModeAsync)
 
 root.change_attributes(event_mask=X.SubstructureRedirectMask | X.SubstructureNotifyMask)
+check = root.create_window(-1, -1, 1, 1, 0, X.CopyFromParent)          # EWMH: tell apps a window manager is running
+for win in (root, check): win.change_property(atom('_NET_SUPPORTING_WM_CHECK'), Xatom.WINDOW, 32, [check.id])
+check.change_property(atom('_NET_WM_NAME'), atom('UTF8_STRING'), 8, b'vanta-wm')
+open(WINS, 'w').write('0')
 open(WSFILE, 'w').write('0')
 CW = (('x', X.CWX), ('y', X.CWY), ('width', X.CWWidth), ('height', X.CWHeight), ('border_width', X.CWBorderWidth))
 
@@ -118,7 +132,7 @@ while True:
             if k == 'desktop':
                 w.configure(x=0, y=0, width=W, height=H, stack_mode=X.Below); w.map(); continue
             w.change_attributes(event_mask=X.EnterWindowMask, border_pixel=IDLE)
-            if k == 'tile': ws[cur].insert(0, w); layout(); seen = True
+            if k == 'tile': ws[cur].insert(0, w); layout()
             w.map(); focus(w, True)
         elif e.type == X.ConfigureRequest:
             if e.window in ws[cur]: layout(); continue          # tiles keep their frame
@@ -131,7 +145,6 @@ while True:
             ignore[e.window.id] -= 1
         elif e.type in (X.UnmapNotify, X.DestroyNotify):
             forget(e.window)
-            if SINGLE and seen and not any(ws): sys.exit(0)   # app closed: back to Vanta
         elif e.type == X.KeyPress:
             fn = BIND.get((e.detail, e.state & (X.Mod4Mask | X.ShiftMask | X.ControlMask | X.Mod1Mask)))
             if fn: fn()

@@ -332,10 +332,14 @@ def matches():
 # ---------- outside apps: give the screen away, take it back ----------
 def outside(cmd, mem='8G', direct=False):
     run = f'systemd-run --user --scope -q -p MemoryMax={mem} {cmd}'
+    status = os.environ.get('XDG_RUNTIME_DIR', '/tmp') + '/vanta-app-status'
+    if os.path.exists(status): os.remove(status)
     D.close(); SEAT.release()                                         # hand over screen AND input
     if direct: subprocess.call(run, shell=True)                       # SDL/kmsdrm app draws to DRM itself
     else: subprocess.call(['startx', HERE + '/xapp', run, '--', 'vt' + os.environ.get('XDG_VTNR', '1'), '-keeptty', '-nolisten', 'tcp'])
     SEAT.take(); open_display(); refresh()
+    code = read(status).strip()
+    ui['msg'] = f'[APP FAILED: {code}]' if code not in ('', '0') else ''      # details: journalctl -t vanta-app
 
 
 # ---------- login (greetd) ----------

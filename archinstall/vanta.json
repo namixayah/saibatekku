@@ -1,0 +1,9 @@
+{
+  "kernels": ["linux"],
+  "audio_config": {"audio": "pipewire"},
+  "network_config": {"type": "nm"},
+  "packages": ["git"],
+  "custom_commands": [
+    "git clone --depth 1 https://github.com/namixayah/saibatekku /opt/vanta && /opt/vanta/install.sh"
+  ]
+}

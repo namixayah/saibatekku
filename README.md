@@ -35,11 +35,51 @@ Every ArtCraft app runs in its own memory-capped scope, so one big canvas can't 
 
 ## Install (Arch Linux base)
 
+On an existing Arch install, from this folder:
+
 ```bash
 sudo ./install.sh
 ```
 
 This installs the packages, sets the boot theme and splash, applies the audio fixes, removes your user and the greeter from the `input` and `video` groups if they were in them (logind gives the active session the screen and keyboard instead), and enables `greetd`, NetworkManager, Bluetooth and power profiles. Reboot afterwards.
+
+### Install with archinstall (from the Arch ISO)
+
+**Option A: one command.** Boot the Arch ISO, connect to the internet (`iwctl` for Wi-Fi), then run:
+
+```bash
+archinstall --config-url https://raw.githubusercontent.com/namixayah/saibatekku/vanta-desktop/archinstall/vanta.json
+```
+
+[`archinstall/vanta.json`](archinstall/vanta.json) pre-selects the `linux` kernel, PipeWire audio, NetworkManager and `git`. It also adds one post-install command that clones this repo to `/opt/vanta` and runs `install.sh` inside the new system. The normal archinstall menu still opens, so you choose the rest yourself:
+
+- **Disk layout, locale, hostname, root password and your user account.**
+- **Bootloader: GRUB.** The Vanta boot theme is GRUB-only. With systemd-boot or Limine everything else still installs, but the boot menu stays plain.
+- **Profile: Minimal.** Don't pick a desktop or greeter profile; Vanta brings its own login screen (greetd).
+
+Then choose Install and reboot when it finishes.
+
+> This only works while the repo is public; raw.githubusercontent.com can't serve a private repo. If it's private, use Option B.
+
+**Option B: by hand at the end of archinstall.** Run plain `archinstall` with the choices above, and add `git` under *Additional packages*. When it finishes, choose **chroot into installation**, then run:
+
+```bash
+git clone https://github.com/namixayah/saibatekku /opt/vanta
+```
+
+```bash
+/opt/vanta/install.sh
+```
+
+```bash
+exit
+```
+
+```bash
+reboot
+```
+
+Either way, `install.sh` runs as root inside the new system, so no `sudo` is needed. To update later, run `git -C /opt/vanta pull` and then `sudo /opt/vanta/install.sh`.
 
 ## Keys
 

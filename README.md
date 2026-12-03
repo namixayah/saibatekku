@@ -19,7 +19,9 @@ Bootloader, boot splash, login, desktop, terminal and every settings page share 
 ## No X11, no Wayland
 
 The kernel drives the screen itself through **DRM/KMS**, and the keyboard and touchpad through evdev.
-`shell.py` uses SDL's `kmsdrm` backend (via pygame) to draw straight to that screen with cairo, and reads input directly.
+`shell.py` uses SDL's `kmsdrm` backend (via pygame) to draw straight to that screen with cairo.
+
+**Secure input (no keylogging hole).** Vanta does *not* put you in the `input` group, which would let any program you run read every keystroke from `/dev/input`. Instead `seat.py` makes the shell the controller of its login session and asks logind for each keyboard and touchpad (`TakeDevice`). logind hands those devices only to the controller of the session that is active on screen, and revokes them the moment it isn't (switching TTY or user). libinput decodes the devices and xkbcommon applies your keyboard layout (`XKB_DEFAULT_LAYOUT`, default `us`). Other programs, including the terminals inside Vanta, only get the keys Vanta passes to them. Screen access comes from logind's seat permissions too, so the `video` group isn't needed either.
 There is no display server between Vanta and the kernel. Because Vanta draws every pixel, the layout isn't fixed:
 
 - **Adjustable frames:** drag a frame's top edge to move it, and its bottom-right corner to resize it. Frames snap to an 8 px grid and are remembered per user. Super+R resets the layout.
@@ -37,7 +39,7 @@ Every ArtCraft app runs in its own memory-capped scope, so one big canvas can't 
 sudo ./install.sh
 ```
 
-This installs the packages, sets the boot theme and splash, applies the audio fixes, adds your user to the `video` and `input` groups (needed to use the screen and keyboard without a display server), and enables `greetd`, NetworkManager, Bluetooth and power profiles. Reboot afterwards.
+This installs the packages, sets the boot theme and splash, applies the audio fixes, removes your user and the greeter from the `input` and `video` groups if they were in them (logind gives the active session the screen and keyboard instead), and enables `greetd`, NetworkManager, Bluetooth and power profiles. Reboot afterwards.
 
 ## Keys
 

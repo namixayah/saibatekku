@@ -1,7 +1,8 @@
 #!/usr/bin/env python3
 """vanta-shell: the whole Vanta desktop, drawn straight to the screen through the kernel's DRM/KMS
 (SDL's kmsdrm backend). No X11, no Wayland: one program owns the display and draws the HUD,
-terminals, settings, launcher and, with --greeter, the login screen.
+terminals, settings, launcher and, with --greeter, the login screen. Keyboard and touchpad come
+from logind through seat.py, so no user needs the `input` group (which would allow keylogging).
 
 Outside apps that only speak X11/Wayland (browsers, Krita...) get a temporary X server that
 exists only while they run; then Vanta takes the screen back.
@@ -14,7 +15,7 @@ import os, re, sys, pty, glob, json, time, fcntl, shlex, socket, struct, select,
 os.environ.setdefault('SDL_VIDEODRIVER', 'kmsdrm'); os.environ.setdefault('SDL_VIDEO_DRIVER', 'kmsdrm')
 import pygame, cairo, pyte
 sys.path.insert(0, os.path.dirname(os.path.realpath(__file__)))
-import art
+import art, seat
 from art import C, A, DIM, BG, text, stroke
 
 GREETER = '--greeter' in sys.argv
@@ -136,13 +137,11 @@ class Term:
         cr.rectangle(x + cx * CW, y + cy * LH + 3, CW, LH); cr.set_source_rgba(*A, .8); cr.fill()
 
 
-KEYS = {pygame.K_RETURN: b'\r', pygame.K_BACKSPACE: b'\x7f', pygame.K_TAB: b'\t', pygame.K_ESCAPE: b'\x1b',
-        pygame.K_UP: b'\x1b[A', pygame.K_DOWN: b'\x1b[B', pygame.K_RIGHT: b'\x1b[C', pygame.K_LEFT: b'\x1b[D',
-        pygame.K_HOME: b'\x1b[H', pygame.K_END: b'\x1b[F', pygame.K_DELETE: b'\x1b[3~',
-        pygame.K_PAGEUP: b'\x1b[5~', pygame.K_PAGEDOWN: b'\x1b[6~'}
-MEDIA = {'volumeup': 'wpctl set-volume -l 1.0 @DEFAULT_AUDIO_SINK@ 5%+', 'volumedown': 'wpctl set-volume @DEFAULT_AUDIO_SINK@ 5%-',
-         'mute': 'wpctl set-mute @DEFAULT_AUDIO_SINK@ toggle', 'audiomute': 'wpctl set-mute @DEFAULT_AUDIO_SINK@ toggle',
-         'brightnessup': 'brightnessctl -q set 5%+', 'brightnessdown': 'brightnessctl -q set 5%-'}
+KEYS = {'Return': b'\r', 'KP_Enter': b'\r', 'BackSpace': b'\x7f', 'Tab': b'\t', 'Escape': b'\x1b', 'Up': b'\x1b[A', 'Down': b'\x1b[B',
+        'Right': b'\x1b[C', 'Left': b'\x1b[D', 'Home': b'\x1b[H', 'End': b'\x1b[F', 'Delete': b'\x1b[3~', 'Prior': b'\x1b[5~', 'Next': b'\x1b[6~'}
+MEDIA = {'XF86AudioRaiseVolume': 'wpctl set-volume -l 1.0 @DEFAULT_AUDIO_SINK@ 5%+', 'XF86AudioLowerVolume': 'wpctl set-volume @DEFAULT_AUDIO_SINK@ 5%-',
+         'XF86AudioMute': 'wpctl set-mute @DEFAULT_AUDIO_SINK@ toggle', 'XF86AudioMicMute': 'wpctl set-mute @DEFAULT_AUDIO_SOURCE@ toggle',
+         'XF86MonBrightnessUp': 'brightnessctl -q set 5%+', 'XF86MonBrightnessDown': 'brightnessctl -q set 5%-'}
 
 # ---------- UI state + immediate-mode widgets ----------
 ui = dict(focusmode=False, launcher=False, sel=0, focus='password' if GREETER else None, msg='', night=os.path.exists(CACHE + '/night'))
@@ -325,10 +324,10 @@ def matches():
 # ---------- outside apps: give the screen away, take it back ----------
 def outside(cmd, mem='8G', direct=False):
     run = f'systemd-run --user --scope -q -p MemoryMax={mem} {cmd}'
-    pygame.display.quit()
+    pygame.display.quit(); SEAT.release()                             # hand over screen AND input
     if direct: subprocess.call(run, shell=True)                       # SDL/kmsdrm app draws to DRM itself
     else: subprocess.call(['startx', HERE + '/xapp', run, '--', 'vt' + os.environ.get('XDG_VTNR', '1'), '-keeptty', '-nolisten', 'tcp'])
-    open_display(); refresh()
+    SEAT.take(); open_display(); refresh()
 
 
 # ---------- login (greetd) ----------
@@ -463,62 +462,69 @@ def draw_desktop(cr):
 
 
 def draw():
+    global frame
     hits.clear(); cr = cairo.Context(surf); cr.set_source_rgb(*BG); cr.paint(); cr.scale(K, K)
     draw_greeter(cr) if GREETER else draw_desktop(cr)
     if ui['night']:   # night light: warm the whole frame (we draw every pixel, so no gamma API needed)
         cr.identity_matrix(); cr.set_operator(cairo.OPERATOR_MULTIPLY); cr.set_source_rgb(1, .86, .72); cr.paint()
-    surf.flush(); screen.blit(pygame.image.frombuffer(surf.get_data(), (W, H), 'BGRA'), (0, 0)); pygame.display.flip()
+    surf.flush(); frame = pygame.image.frombuffer(surf.get_data(), (W, H), 'BGRA')
+
+
+def present():
+    """Show the last frame plus our own pointer (moving the pointer never re-renders the frame)."""
+    screen.blit(frame, (0, 0)); x, y, k = int(ptr[0]), int(ptr[1]), int(K)
+    for col, wd in (((1, 3, 4), 5 * k), ((79, 214, 240), 2 * k)):
+        pygame.draw.lines(screen, col, True, [(x, y), (x, y + 18 * k), (x + 5 * k, y + 13 * k), (x + 12 * k, y + 12 * k)], wd)
+    pygame.display.flip()
 
 
 def open_display():
-    global screen, surf, W, H, K
-    pygame.display.init()
+    global screen, surf, W, H, K, frame
+    pygame.display.init(); pygame.mouse.set_visible(False)
     screen = pygame.display.set_mode(pygame.display.get_desktop_sizes()[0], pygame.FULLSCREEN); W, H = screen.get_size()
     surf, K = cairo.ImageSurface(cairo.FORMAT_ARGB32, W, H), W / 1280
-    pygame.key.set_repeat(400, 35)
+    frame = pygame.Surface((W, H))
 
 
-# ---------- input ----------
-def type_into(name, e):
-    if e.key == pygame.K_BACKSPACE: fields[name] = fields[name][:-1]
-    elif e.unicode and e.unicode.isprintable(): fields[name] += e.unicode
+# ---------- input (from logind via seat.py; never from /dev/input directly) ----------
+def type_into(f, name, text):
+    if name == 'BackSpace': fields[f] = fields[f][:-1]
+    elif text and text.isprintable(): fields[f] += text
 
 
-def key(e):
+def key(name, text, mods):
     global active
-    name, sup = pygame.key.name(e.key).lower().replace(' ', ''), e.mod & pygame.KMOD_GUI
     if name in MEDIA: bg(MEDIA[name]); refresh('vol', 'bright'); return
+    enter = name in ('Return', 'KP_Enter')
     if GREETER:
-        if e.key in (pygame.K_RETURN, pygame.K_TAB):
+        if enter or name == 'Tab':
             if ui['focus'] == 'user': ui['focus'] = 'password'
-            elif e.key == pygame.K_RETURN: login()
-        else: type_into(ui['focus'] or 'password', e)
+            elif enter: login()
+        else: type_into(ui['focus'] or 'password', name, text)
         return
-    if sup:
-        if e.key == pygame.K_RETURN: open_term()
-        elif e.key == pygame.K_SPACE: ui.update(launcher=not ui['launcher'], focus='query', sel=0); fields['query'] = ''
-        elif e.key == pygame.K_q: close_view()
-        elif e.key == pygame.K_f: ui['focusmode'] = not ui['focusmode']; relayout()
-        elif e.key == pygame.K_r: reset_layout()
-        elif e.key == pygame.K_TAB and views: active = (active + 1) % len(views)
-        elif e.key == pygame.K_e and e.mod & pygame.KMOD_SHIFT: sys.exit(0)
-        elif pygame.K_1 <= e.key <= pygame.K_9 and e.key - pygame.K_1 < len(views): active = e.key - pygame.K_1
+    if 'Mod4' in mods:
+        low = name.lower()
+        if enter: open_term()
+        elif name == 'space': ui.update(launcher=not ui['launcher'], focus='query', sel=0); fields['query'] = ''
+        elif low == 'q': close_view()
+        elif low == 'f': ui['focusmode'] = not ui['focusmode']; relayout()
+        elif low == 'r': reset_layout()
+        elif name in ('Tab', 'ISO_Left_Tab') and views: active = (active + 1) % len(views)
+        elif low == 'e' and 'Shift' in mods: sys.exit(0)
+        elif len(name) == 1 and name in '123456789' and int(name) <= len(views): active = int(name) - 1
         return
     if ui['launcher']:
         m = matches()
-        if e.key == pygame.K_ESCAPE: ui.update(launcher=False, focus=None)
-        elif e.key == pygame.K_DOWN: ui['sel'] = min(ui['sel'] + 1, len(m) - 1)
-        elif e.key == pygame.K_UP: ui['sel'] = max(ui['sel'] - 1, 0)
-        elif e.key == pygame.K_RETURN and m: ui.update(launcher=False, focus=None); m[min(ui['sel'], len(m) - 1)][1]()
-        else: type_into('query', e); ui['sel'] = 0
+        if name == 'Escape': ui.update(launcher=False, focus=None)
+        elif name == 'Down': ui['sel'] = min(ui['sel'] + 1, len(m) - 1)
+        elif name == 'Up': ui['sel'] = max(ui['sel'] - 1, 0)
+        elif enter and m: ui.update(launcher=False, focus=None); m[min(ui['sel'], len(m) - 1)][1]()
+        else: type_into('query', name, text); ui['sel'] = 0
     elif ui['focus']:
-        if e.key in (pygame.K_RETURN, pygame.K_ESCAPE): ui['focus'] = None
-        else: type_into(ui['focus'], e)
+        if enter or name == 'Escape': ui['focus'] = None
+        else: type_into(ui['focus'], name, text)
     elif views and isinstance(views[active], Term):
-        t = views[active]
-        if e.mod & pygame.KMOD_CTRL and pygame.K_a <= e.key <= pygame.K_z: t.send(bytes([e.key - pygame.K_a + 1]))
-        elif e.key in KEYS: t.send(KEYS[e.key])
-        elif e.unicode: t.send(e.unicode.encode())
+        views[active].send(KEYS.get(name) or text.encode())      # xkb already turns Ctrl+C into \x03
 
 
 def click(pos):
@@ -530,27 +536,34 @@ def click(pos):
 
 # ---------- main loop ----------
 open_display()
+SEAT = seat.Seat()                                    # keyboard/touchpad via logind (no `input` group)
+ptr = [W / 2, H / 2]
 if GREETER:
     fields['user'] = next((p.split(':')[0] for p in read('/etc/passwd').splitlines() if 1000 <= int(p.split(':')[2]) < 60000), '')
 else:
     bg(HERE + '/fixes.sh'); open_term()
 refresh(); sample(); pygame.time.set_timer(TICK, 1000)
-ticks, dirty = 0, True
+ticks, dirty, moved = 0, True, False
 while True:
-    fds = [v.fd for v in views if isinstance(v, Term)]
-    for fd in (select.select(fds, [], [], 0.016)[0] if fds else (time.sleep(0.016) or [])):
-        t = next(v for v in views if isinstance(v, Term) and v.fd == fd)
-        if not t.pump(): active = views.index(t); close_view()
-        dirty = True
+    terms = {v.fd: v for v in views if isinstance(v, Term)}
+    for fd in select.select(list(terms) + [SEAT.fileno()], [], [], 0.016)[0]:
+        if fd in terms:
+            if not terms[fd].pump(): active = views.index(terms[fd]); close_view()
+            dirty = True
+    for ev in SEAT.events():
+        if ev[0] == 'key': key(*ev[1:]); dirty = True
+        elif ev[0] == 'motion':
+            ptr[0], ptr[1] = min(max(0, ptr[0] + ev[1] * K), W - 1), min(max(0, ptr[1] + ev[2] * K), H - 1); moved = True
+            if drag: move_drag(ptr); dirty = True
+        elif ev[0] == 'button':
+            if ev[1] and not start_drag(ptr): click(ptr)
+            elif not ev[1] and drag: end_drag()
+            dirty = True
     for e in pygame.event.get():
-        dirty = True
         if e.type == pygame.QUIT: sys.exit(0)
-        elif e.type == pygame.KEYDOWN: key(e)
-        elif e.type == pygame.MOUSEBUTTONDOWN and e.button == 1:
-            if not start_drag(e.pos): click(e.pos)
-        elif e.type == pygame.MOUSEMOTION and drag: move_drag(e.pos)
-        elif e.type == pygame.MOUSEBUTTONUP and drag: end_drag()
-        elif e.type == TICK:
-            sample(); ticks += 1
+        if e.type == TICK:
+            sample(); ticks += 1; SEAT.check()
             if ticks % 10 == 0 and not GREETER: refresh()
-    if dirty: draw(); dirty = False
+        dirty = True
+    if dirty: draw()
+    if dirty or moved: present(); dirty = moved = False

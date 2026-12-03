@@ -8,9 +8,9 @@ cd "$(dirname "$(readlink -f "$0")")"
 echo ">> packages"
 pacman -S --needed --noconfirm \
   linux linux-firmware mesa vulkan-intel intel-media-driver \
-  sdl2 python python-pygame python-cairo ttf-jetbrains-mono \
+  sdl2 libinput libxkbcommon python python-pygame python-cairo python-dbus ttf-jetbrains-mono \
   greetd networkmanager bluez bluez-utils brightnessctl power-profiles-daemon plymouth \
-  xorg-server xorg-xinit xorg-xrdb xorg-xsetroot python-xlib   # X only for outside apps, on demand
+  xorg-server xorg-xinit xorg-xrdb xorg-xsetroot xf86-input-libinput python-xlib   # X only for outside apps, on demand
 
 # pyte (terminal emulation): from the repos if packaged, else from PyPI
 pacman -S --needed --noconfirm python-pyte 2>/dev/null || pip install --break-system-packages pyte
@@ -23,9 +23,10 @@ install -m755 bin/vanta-audio-fix /usr/local/bin/
 install -Dm644 conf/20-vanta.conf /etc/X11/xorg.conf.d/20-vanta.conf
 install -Dm644 conf/greetd.toml /etc/greetd/config.toml
 getent passwd greeter >/dev/null || useradd -r -M -s /usr/bin/nologin greeter
-# Drawing straight to DRM/KMS and reading the keyboard/touchpad without a display server needs these groups.
-usermod -aG video,input greeter
-[ -n "$SUDO_USER" ] && usermod -aG video,input "$SUDO_USER"
+# No `input` or `video` groups: logind grants the screen to the active session and hands keyboard and
+# touchpad fds only to Vanta (the session controller). Undo the group grant from older Vanta versions:
+gpasswd -d greeter video 2>/dev/null || true
+for u in greeter ${SUDO_USER:-}; do gpasswd -d "$u" input 2>/dev/null || true; done
 
 echo ">> boot splash (same art as the login screen)"
 P=/usr/share/plymouth/themes/vanta; install -d $P

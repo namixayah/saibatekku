@@ -8,12 +8,13 @@ cd "$(dirname "$(readlink -f "$0")")"
 echo ">> packages"
 pacman -S --needed --noconfirm \
   linux linux-firmware mesa vulkan-intel intel-media-driver \
-  sdl2 libinput libxkbcommon python python-pygame python-cairo python-dbus ttf-jetbrains-mono \
+  libdrm libinput libxkbcommon python python-cairo python-dbus ttf-jetbrains-mono \
   greetd networkmanager bluez bluez-utils brightnessctl power-profiles-daemon plymouth \
   xorg-server xorg-xinit xorg-xrdb xorg-xsetroot xf86-input-libinput python-xlib   # X only for outside apps, on demand
 
 # pyte (terminal emulation): from the repos if packaged, else from PyPI
-pacman -S --needed --noconfirm python-pyte 2>/dev/null || pip install --break-system-packages pyte
+pacman -S --needed --noconfirm python-pyte 2>/dev/null ||
+  { pacman -S --needed --noconfirm python-pip && pip install --break-system-packages pyte; }
 
 echo ">> vanta files"
 install -d /usr/lib/vanta /usr/share/vanta/fixes.d

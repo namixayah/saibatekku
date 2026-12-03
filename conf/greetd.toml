@@ -1,7 +1,9 @@
 # Login: greetd runs the Vanta shell in greeter mode, drawing straight to the screen (DRM/KMS) on VT 1.
+# Its output goes to the journal (journalctl -t vanta), never onto the screen. If Vanta can't start,
+# greetd's plain text login (agreety) takes over, so you can always log in.
 [terminal]
 vt = 1
 
 [default_session]
-command = "/usr/lib/vanta/shell.py --greeter"
+command = "sh -c 'systemd-cat -t vanta /usr/lib/vanta/shell.py --greeter || exec agreety --cmd /usr/lib/vanta/session'"
 user = "greeter"

@@ -19,9 +19,9 @@ Bootloader, boot splash, login, desktop, terminal and every settings page share 
 ## No X11, no Wayland
 
 The kernel drives the screen itself through **DRM/KMS**, and the keyboard and touchpad through evdev.
-`shell.py` uses SDL's `kmsdrm` backend (via pygame) to draw straight to that screen with cairo.
+`shell.py` draws every frame with cairo into two plain framebuffers it gets from the kernel (DRM "dumb buffers") and flips between them. There is no SDL, EGL, X11 or Wayland between Vanta and the panel.
 
-**Secure input (no keylogging hole).** Vanta does *not* put you in the `input` group, which would let any program you run read every keystroke from `/dev/input`. Instead `seat.py` makes the shell the controller of its login session and asks logind for each keyboard and touchpad (`TakeDevice`). logind hands those devices only to the controller of the session that is active on screen, and revokes them the moment it isn't (switching TTY or user). libinput decodes the devices and xkbcommon applies your keyboard layout (`XKB_DEFAULT_LAYOUT`, default `us`). Other programs, including the terminals inside Vanta, only get the keys Vanta passes to them. Screen access comes from logind's seat permissions too, so the `video` group isn't needed either.
+**Secure input (no keylogging hole).** Vanta does *not* put you in the `input` group, which would let any program you run read every keystroke from `/dev/input`. Instead `seat.py` makes the shell the controller of its login session and asks logind for each keyboard and touchpad (`TakeDevice`). logind hands those devices only to the controller of the session that is active on screen, and revokes them the moment it isn't (switching TTY or user). libinput decodes the devices and xkbcommon applies your keyboard layout (`XKB_DEFAULT_LAYOUT`, default `us`). Other programs, including the terminals inside Vanta, only get the keys Vanta passes to them. The screen is opened the same way: logind opens the GPU for Vanta and only lets it drive the display while its session is active, so the `video` group isn't needed either.
 There is no display server between Vanta and the kernel. Because Vanta draws every pixel, the layout isn't fixed:
 
 - **Adjustable frames:** drag a frame's top edge to move it, and its bottom-right corner to resize it. Frames snap to an 8 px grid and are remembered per user. Super+R resets the layout.
@@ -83,6 +83,8 @@ Either way, `install.sh` runs as root inside the new system, so no `sudo` is nee
 
 ## Keys
 
+Ctrl+Alt+F1–F12 switch text consoles as usual (Vanta passes them to logind, since the kernel ignores them while Vanta owns the screen).
+
 | Keys | Action |
 |---|---|
 | Super+Enter | new terminal |
@@ -111,3 +113,11 @@ Use `vanta-audio-fix status` and `vanta-audio-fix test` to check.
 
 - **ArtCraft:** add apps on the ArtCraft page (Super+Space → ARTCRAFT). Each one launches in its own memory-capped scope (default 8 GB), so one big canvas can't freeze the laptop.
 - **UCalgary:** put corrections in `~/.config/vanta/fixes.d/` as executable scripts. They run at every login and show ok / fail / off in the panel. The eduroam fix creates the campus Wi‑Fi profile from your UCID.
+
+## If something goes wrong
+
+- **Vanta can't start the login screen:** greetd falls back to a plain text login, so you can still sign in.
+- **The desktop fails after you log in:** you get a normal shell instead of a dead screen.
+- **The screen freezes:** Vanta gives up after 40 seconds, logs where it was stuck, and the fallback takes over.
+- **Logs:** Vanta's messages go to the journal, never onto the screen. Read them with `journalctl -t vanta -b`.
+- **Another console:** press Ctrl+Alt+F2 to get a text login on a different console at any time.

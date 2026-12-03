@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
-"""vanta-shell: the whole Vanta desktop, drawn straight to the screen through the kernel's DRM/KMS
-(SDL's kmsdrm backend). No X11, no Wayland: one program owns the display and draws the HUD,
-terminals, settings, launcher and, with --greeter, the login screen. Keyboard and touchpad come
-from logind through seat.py, so no user needs the `input` group (which would allow keylogging).
+"""vanta-shell: the whole Vanta desktop, drawn straight to the screen through the kernel's DRM/KMS.
+No X11, no Wayland, no SDL: one program owns the display and draws the HUD, terminals, settings,
+launcher and, with --greeter, the login screen. Screen, keyboard and touchpad come from logind
+through seat.py, so no user needs the `video` or `input` group (which would allow keylogging).
 
 Outside apps that only speak X11/Wayland (browsers, Krita...) get a temporary X server that
 exists only while they run; then Vanta takes the screen back.
@@ -11,9 +11,9 @@ Super+Enter terminal · Super+Space launcher · Super+Tab next view · Super+1..
 Super+F focus mode · Super+R reset layout · Super+Q close view · Super+Shift+E log out
 Drag a frame's top edge to move it, its bottom-right corner to resize it (saved per user).
 """
-import os, re, sys, pty, glob, json, time, fcntl, shlex, socket, struct, select, termios, threading, subprocess, collections
-os.environ.setdefault('SDL_VIDEODRIVER', 'kmsdrm'); os.environ.setdefault('SDL_VIDEO_DRIVER', 'kmsdrm')
-import pygame, cairo, pyte
+import os, re, sys, pty, glob, json, time, fcntl, shlex, socket, struct, select, termios, threading, subprocess, collections, faulthandler
+faulthandler.dump_traceback_later(40, exit=True)  # never hang on a dead screen: log where it stuck, exit, greetd falls back
+import cairo, pyte
 sys.path.insert(0, os.path.dirname(os.path.realpath(__file__)))
 import art, seat
 from art import C, A, DIM, BG, text, stroke
@@ -35,7 +35,7 @@ DEFAULT = [list(r) for r in art.slots(1280, 800)]
 S = json.load(open(LAYOUT)) if os.path.exists(LAYOUT) else [list(r) for r in DEFAULT]
 FOCUS = [250, 150, 990, 600]                     # focus mode: the active frame takes the HUD
 FG, q = (.79, .86, .89), shlex.quote
-REDRAW, TICK = pygame.USEREVENT, pygame.USEREVENT + 1
+WAKE_R, WAKE_W = os.pipe()                       # background threads poke this to request a redraw
 
 
 def sh(cmd):
@@ -68,7 +68,7 @@ def refresh(*keys, then=None):
     def work():
         if then: ui['msg'] = (sh(then + ' 2>&1').strip().splitlines() or [''])[-1][:90]
         for k in keys or QUERIES: cache[k] = sh(QUERIES[k])
-        pygame.event.post(pygame.event.Event(REDRAW))
+        os.write(WAKE_W, b'.')
     threading.Thread(target=work, daemon=True).start()
 
 
@@ -332,7 +332,7 @@ def matches():
 # ---------- outside apps: give the screen away, take it back ----------
 def outside(cmd, mem='8G', direct=False):
     run = f'systemd-run --user --scope -q -p MemoryMax={mem} {cmd}'
-    pygame.display.quit(); SEAT.release()                             # hand over screen AND input
+    D.close(); SEAT.release()                                         # hand over screen AND input
     if direct: subprocess.call(run, shell=True)                       # SDL/kmsdrm app draws to DRM itself
     else: subprocess.call(['startx', HERE + '/xapp', run, '--', 'vt' + os.environ.get('XDG_VTNR', '1'), '-keeptty', '-nolisten', 'tcp'])
     SEAT.take(); open_display(); refresh()
@@ -353,7 +353,7 @@ def login():
     while r.get('type') == 'auth_message':
         r = greetd(type='post_auth_message_response', response=fields['password'] if r.get('auth_message_type') in ('secret', 'visible') else None)
     if r.get('type') == 'success':
-        greetd(type='start_session', cmd=[HERE + '/shell.py'], env=['XDG_SESSION_TYPE=tty', 'XDG_CURRENT_DESKTOP=Vanta']); sys.exit(0)
+        greetd(type='start_session', cmd=[HERE + '/session'], env=['XDG_SESSION_TYPE=tty', 'XDG_CURRENT_DESKTOP=Vanta']); sys.exit(0)
     greetd(type='cancel_session'); ui['msg'] = (r.get('description') or 'access denied').upper(); fields['password'] = ''
 
 
@@ -470,28 +470,26 @@ def draw_desktop(cr):
 
 
 def draw():
-    global frame
     hits.clear(); cr = cairo.Context(surf); cr.set_source_rgb(*BG); cr.paint(); cr.scale(K, K)
     draw_greeter(cr) if GREETER else draw_desktop(cr)
     if ui['night']:   # night light: warm the whole frame (we draw every pixel, so no gamma API needed)
         cr.identity_matrix(); cr.set_operator(cairo.OPERATOR_MULTIPLY); cr.set_source_rgb(1, .86, .72); cr.paint()
-    surf.flush(); frame = pygame.image.frombuffer(surf.get_data(), (W, H), 'BGRA')
+    surf.flush()
 
 
 def present():
-    """Show the last frame plus our own pointer (moving the pointer never re-renders the frame)."""
-    screen.blit(frame, (0, 0)); x, y, k = int(ptr[0]), int(ptr[1]), int(K)
-    for col, wd in (((1, 3, 4), 5 * k), ((79, 214, 240), 2 * k)):
-        pygame.draw.lines(screen, col, True, [(x, y), (x, y + 18 * k), (x + 5 * k, y + 13 * k), (x + 12 * k, y + 12 * k)], wd)
-    pygame.display.flip()
+    """Copy the last frame into the hidden framebuffer, add our own pointer, flip. Moving the pointer never re-renders."""
+    m = D.back(); m[:len(buf)] = buf
+    cr = cairo.Context(cairo.ImageSurface.create_for_data(m, cairo.FORMAT_RGB24, W, H, D.pitch))
+    cr.translate(*ptr); cr.scale(K, K); cr.move_to(0, 0); cr.line_to(0, 18); cr.line_to(5, 13); cr.line_to(12, 12); cr.close_path()
+    cr.set_source_rgb(.004, .012, .016); cr.fill_preserve(); stroke(cr, C, 1, 1.4)
+    D.flip(); faulthandler.cancel_dump_traceback_later()
 
 
 def open_display():
-    global screen, surf, W, H, K, frame
-    pygame.display.init(); pygame.mouse.set_visible(False)
-    screen = pygame.display.set_mode(pygame.display.get_desktop_sizes()[0], pygame.FULLSCREEN); W, H = screen.get_size()
-    surf, K = cairo.ImageSurface(cairo.FORMAT_ARGB32, W, H), W / 1280
-    frame = pygame.Surface((W, H))
+    global D, surf, buf, W, H, K
+    D = seat.Display(SEAT); W, H, K = D.W, D.H, D.W / 1280
+    buf = bytearray(D.pitch * H); surf = cairo.ImageSurface.create_for_data(buf, cairo.FORMAT_RGB24, W, H, D.pitch)
 
 
 # ---------- input (from logind via seat.py; never from /dev/input directly) ----------
@@ -502,6 +500,7 @@ def type_into(f, name, text):
 
 def key(name, text, mods):
     global active
+    if name.startswith('XF86Switch_VT_'): SEAT.switch_vt(int(name[14:])); return   # Ctrl+Alt+F1..F12
     if name in MEDIA: bg(MEDIA[name]); refresh('vol', 'bright'); return
     enter = name in ('Return', 'KP_Enter')
     if GREETER:
@@ -543,19 +542,22 @@ def click(pos):
 
 
 # ---------- main loop ----------
+SEAT = seat.Seat()                                    # screen, keyboard, touchpad via logind (no `video`/`input` group)
 open_display()
-SEAT = seat.Seat()                                    # keyboard/touchpad via logind (no `input` group)
 ptr = [W / 2, H / 2]
 if GREETER:
-    fields['user'] = next((p.split(':')[0] for p in read('/etc/passwd').splitlines() if 1000 <= int(p.split(':')[2]) < 60000), '')
+    fields['user'] = next((u[0] for u in (p.split(':') for p in read('/etc/passwd').splitlines()) if len(u) > 6 and 1000 <= int(u[2]) < 60000
+                           and not u[6].endswith(('nologin', 'false'))), '')   # first real person, not a service account
 else:
     bg(HERE + '/fixes.sh'); open_term()
-refresh(); sample(); pygame.time.set_timer(TICK, 1000)
-ticks, dirty, moved = 0, True, False
+refresh(); sample()
+ticks, dirty, moved, tick_at = 0, True, False, time.monotonic() + 1
 while True:
     terms = {v.fd: v for v in views if isinstance(v, Term)}
-    for fd in select.select(list(terms) + [SEAT.fileno()], [], [], 0.016)[0]:
-        if fd in terms:
+    wait = .02 if SEAT.held else max(0, tick_at - time.monotonic())   # sleep until input, output or the next second
+    for fd in select.select(list(terms) + [SEAT.fileno(), WAKE_R], [], [], wait)[0]:
+        if fd == WAKE_R: os.read(WAKE_R, 512); dirty = True
+        elif fd in terms:
             if not terms[fd].pump(): active = views.index(terms[fd]); close_view()
             dirty = True
     for ev in SEAT.events():
@@ -567,11 +569,9 @@ while True:
             if ev[1] and not start_drag(ptr): click(ptr)
             elif not ev[1] and drag: end_drag()
             dirty = True
-    for e in pygame.event.get():
-        if e.type == pygame.QUIT: sys.exit(0)
-        if e.type == TICK:
-            sample(); ticks += 1; SEAT.check()
-            if ticks % 10 == 0 and not GREETER: refresh()
-        dirty = True
+    if time.monotonic() >= tick_at:                    # once a second: clock, graphs, session state
+        tick_at = time.monotonic() + 1; sample(); ticks += 1; dirty = True
+        if SEAT.check(): moved = True                   # back on our VT: show the screen again
+        if ticks % 10 == 0 and not GREETER: refresh()
     if dirty: draw()
     if dirty or moved: present(); dirty = moved = False

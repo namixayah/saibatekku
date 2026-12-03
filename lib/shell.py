@@ -20,8 +20,16 @@ from art import C, A, DIM, BG, text, stroke
 
 GREETER = '--greeter' in sys.argv
 HERE = os.path.dirname(os.path.realpath(__file__))
-CFG, CACHE = os.path.expanduser('~/.config/vanta'), os.path.expanduser('~/.cache/vanta')
-for d in (CFG, CACHE): os.makedirs(d, exist_ok=True)
+def home_dir(xdg, sub):
+    """~/.config/vanta etc. The greeter account has no writable home, so it gets a private temp dir."""
+    for d in (os.environ.get(xdg, os.path.expanduser('~/' + sub)) + '/vanta',
+              os.environ.get('XDG_RUNTIME_DIR', '/nonexistent') + '/vanta-' + sub.strip('.')):
+        try: os.makedirs(d, exist_ok=True); return d
+        except OSError: pass
+    import tempfile; return tempfile.mkdtemp(prefix='vanta-')
+
+
+CFG, CACHE = home_dir('XDG_CONFIG_HOME', '.config'), home_dir('XDG_CACHE_HOME', '.cache')
 LAYOUT = CFG + '/layout.json'
 DEFAULT = [list(r) for r in art.slots(1280, 800)]
 S = json.load(open(LAYOUT)) if os.path.exists(LAYOUT) else [list(r) for r in DEFAULT]

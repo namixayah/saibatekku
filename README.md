@@ -56,6 +56,12 @@ On an existing Arch install, from this folder:
 sudo ./install.sh
 ```
 
+To update later, from the same folder:
+
+```bash
+sudo ./update.sh
+```
+
 This installs the packages, builds the compositor (a few minutes the first time), sets the boot theme and splash, applies the audio fixes, removes your user and the greeter from the `input` and `video` groups if they were in them (logind gives the active session the screen and keyboard instead), and enables `greetd`, NetworkManager, Bluetooth and power profiles. Reboot afterwards.
 
 ### Install with archinstall (from the Arch ISO)
@@ -94,7 +100,7 @@ exit
 reboot
 ```
 
-Either way, `install.sh` runs as root inside the new system, so no `sudo` is needed. To update later, run `git -C /opt/vanta pull` and then `sudo /opt/vanta/install.sh` (it rebuilds the compositor).
+Either way, `install.sh` runs as root inside the new system, so no `sudo` is needed. To update later, run `sudo /opt/vanta/update.sh`. It pulls the latest code and runs `install.sh` again, which rebuilds the compositor. Log out and back in afterwards (reboot if the boot theme or audio fixes changed).
 
 ## Keys
 

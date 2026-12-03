@@ -37,6 +37,7 @@ ev_next, ev_type, ev_free = fn(LI, 'libinput_get_event', vp, vp), fn(LI, 'libinp
 ev_device = fn(LI, 'libinput_event_get_device', vp, vp)
 ev_kb, ev_ptr = fn(LI, 'libinput_event_get_keyboard_event', vp, vp), fn(LI, 'libinput_event_get_pointer_event', vp, vp)
 kb_key, kb_state = fn(LI, 'libinput_event_keyboard_get_key', u32, vp), fn(LI, 'libinput_event_keyboard_get_key_state', i32, vp)
+kb_count = fn(LI, 'libinput_event_keyboard_get_seat_key_count', u32, vp)
 p_dx, p_dy = fn(LI, 'libinput_event_pointer_get_dx', ct.c_double, vp), fn(LI, 'libinput_event_pointer_get_dy', ct.c_double, vp)
 p_button, p_bstate = fn(LI, 'libinput_event_pointer_get_button', u32, vp), fn(LI, 'libinput_event_pointer_get_button_state', i32, vp)
 cfg_tap = fn(LI, 'libinput_device_config_tap_set_enabled', i32, vp, i32)
@@ -92,7 +93,7 @@ class Seat:
         obj = bus.get_object('org.freedesktop.login1', '/org/freedesktop/login1/session/auto')
         self.session = dbus.Interface(obj, 'org.freedesktop.login1.Session')
         self.props = dbus.Interface(obj, 'org.freedesktop.DBus.Properties')
-        self.fds, self.held, self.active = {}, None, True
+        self.fds, self.held, self.active, self.down = {}, None, True, set()
         self.iface = Interface(OPEN(self._open), CLOSE(self._close))      # keep references alive
         self.session.TakeControl(False)
         self.li = li_create(ct.byref(self.iface), None, udev_new())
@@ -130,6 +131,19 @@ class Seat:
         mods = {m for m in ('Shift', 'Control', 'Mod1', 'Mod4') if xkb_mod(self.xs, m.encode(), MODS_EFFECTIVE) > 0}
         return ('key', name, text, mods)
 
+    def _press(self, code, down, count, out):
+        """One physical key change. The same key can arrive from two devices (laptop keyboard + a firmware or
+        virtual keyboard): only the first press and the last release on the whole seat count, like any compositor."""
+        if down:
+            if count != 1 or code in self.down: return                        # duplicate press
+            self.down.add(code); out.append(self._key(code))
+            self.held = (code, time.monotonic() + .4) if xkb_repeats(self.keymap, code) else None
+        else:
+            if count != 0 or code not in self.down: return                    # duplicate / stray release
+            self.down.discard(code)
+            if self.held and self.held[0] == code: self.held = None
+        xkb_update(self.xs, code, 1 if down else 0)
+
     def events(self):
         """Drain pending input: ('key', name, text, mods) / ('motion', dx, dy) / ('button', down)."""
         out = []; li_dispatch(self.li)
@@ -140,13 +154,7 @@ class Seat:
             if t == DEVICE_ADDED:
                 d = ev_device(ev); cfg_tap(d, 1); cfg_natural(d, 1); cfg_dwt(d, 1)
             elif t == KEY:
-                k = ev_kb(ev); code, down = kb_key(k) + 8, kb_state(k) == 1
-                if down:
-                    out.append(self._key(code))
-                    self.held = (code, time.monotonic() + .4) if xkb_repeats(self.keymap, code) else None
-                elif self.held and self.held[0] == code:
-                    self.held = None
-                xkb_update(self.xs, code, 1 if down else 0)
+                k = ev_kb(ev); self._press(kb_key(k) + 8, kb_state(k) == 1, kb_count(k), out)
             elif t == MOTION:
                 p = ev_ptr(ev); out.append(('motion', p_dx(p), p_dy(p)))
             elif t == BUTTON:
@@ -158,7 +166,7 @@ class Seat:
         return out
 
     def _fresh_state(self):
-        xkb_state_free(self.xs); self.xs, self.held = xkb_state_new(self.keymap), None
+        xkb_state_free(self.xs); self.xs, self.held, self.down = xkb_state_new(self.keymap), None, set()
 
     def check(self):
         """Call about once a second: reopen devices when our session becomes active again."""

@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
-"""vanta-wm: tiny X11 window manager, used only inside the temporary X server Vanta starts for
-outside apps (VANTA_SINGLE=1: every window fills the screen). The xapp script decides when X ends;
-this only keeps $XDG_RUNTIME_DIR/vanta-wins up to date with how many app windows are open.
+"""vanta-wm: tiny X11 window manager, used only inside the private Xwayland that xapp starts for an
+X11-only app (VANTA_SINGLE=1: every window fills that X screen). xapp decides when X ends; this keeps
+$XDG_RUNTIME_DIR/vanta-wins-N up to date with how many app windows are open.
 
 Super+Enter terminal · Super+Space launcher · Super+A quick settings · Super+Q close
 Super+F fullscreen · Super+Tab rotate frames · Super+1/2/3 workspaces · Super+Shift+E log out
@@ -20,7 +20,7 @@ PROTOS, DELETE, WTYPE = atom('WM_PROTOCOLS'), atom('WM_DELETE_WINDOW'), atom('_N
 DESKTOP = atom('_NET_WM_WINDOW_TYPE_DESKTOP')
 FLOAT = {atom('_NET_WM_WINDOW_TYPE_' + t) for t in ('DIALOG', 'UTILITY', 'SPLASH', 'DOCK', 'MENU', 'POPUP_MENU', 'TOOLTIP', 'NOTIFICATION')}
 WSFILE = os.path.join(os.environ.get('XDG_RUNTIME_DIR', '/tmp'), 'vanta-ws')
-WINS = os.path.join(os.environ.get('XDG_RUNTIME_DIR', '/tmp'), 'vanta-wins')
+WINS = os.path.join(os.environ.get('XDG_RUNTIME_DIR', '/tmp'), 'vanta-wins-' + os.environ.get('DISPLAY', ':0').lstrip(':').split('.')[0])
 ws, cur, full, focused, ignore = [[], [], []], 0, None, None, {}
 
 

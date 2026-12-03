@@ -1,21 +1,19 @@
 #!/usr/bin/env python3
-"""vanta-shell: the whole Vanta desktop, drawn straight to the screen through the kernel's DRM/KMS.
-No X11, no Wayland, no SDL: one program owns the display and draws the HUD, terminals, settings,
-launcher and, with --greeter, the login screen. Screen, keyboard and touchpad come from logind
-through seat.py, so no user needs the `video` or `input` group (which would allow keylogging).
-
-Outside apps that only speak X11/Wayland (browsers, Krita...) get a temporary X server that
-exists only while they run; then Vanta takes the screen back.
+"""vanta-shell: the Vanta HUD. Draws the interface (frames, terminals, settings, launcher and, with
+--greeter, the login screen) with cairo into memory shared with the `vanta` compositor (Rust, comp/).
+The compositor owns the GPU, screen, keyboard and touchpad (through logind: no `video`/`input` group,
+no keylogging), composites app windows (Firefox, Krita...) into our frames on the GPU, and sends us
+the input meant for the HUD. Protocol: one JSON object per line, see comp/src/main.rs.
 
 Super+Enter terminal · Super+Space launcher · Super+Tab next view · Super+1..9 pick view
 Super+F focus mode · Super+R reset layout · Super+Q close view · Super+Shift+E log out
 Drag a frame's top edge to move it, its bottom-right corner to resize it (saved per user).
 """
-import os, re, sys, pty, glob, json, time, fcntl, shlex, socket, struct, select, termios, threading, subprocess, collections, faulthandler
+import os, re, sys, pty, glob, json, mmap, time, fcntl, shlex, socket, struct, select, termios, threading, subprocess, collections, faulthandler
 faulthandler.dump_traceback_later(40, exit=True)  # never hang on a dead screen: log where it stuck, exit, greetd falls back
 import cairo, pyte
 sys.path.insert(0, os.path.dirname(os.path.realpath(__file__)))
-import art, seat
+import art
 from art import C, A, DIM, BG, text, stroke
 
 GREETER = '--greeter' in sys.argv
@@ -152,9 +150,9 @@ MEDIA = {'XF86AudioRaiseVolume': 'wpctl set-volume -l 1.0 @DEFAULT_AUDIO_SINK@ 5
          'XF86MonBrightnessUp': 'brightnessctl -q set 5%+', 'XF86MonBrightnessDown': 'brightnessctl -q set 5%-'}
 
 # ---------- UI state + immediate-mode widgets ----------
-ui = dict(focusmode=False, launcher=False, sel=0, focus='password' if GREETER else None, msg='', night=os.path.exists(CACHE + '/night'))
+ui = dict(appfocus=False, focusmode=False, launcher=False, sel=0, focus='password' if GREETER else None, msg='', night=os.path.exists(CACHE + '/night'))
 fields = collections.defaultdict(str)
-views, hits, drag = [], [], None                                # views: Term objects or page names
+views, hits, drag = [], [], None                                # views: Term, App (a window) or page names
 active = 0
 
 
@@ -247,16 +245,17 @@ ART = CFG + '/artcraft.json'
 
 
 def p_artcraft(cr, x, y, w, h):
-    """ArtCraft launcher. DRM apps (SDL/kmsdrm) take the screen directly; X11 apps get a temporary X server.
-    Every app runs in its own memory-capped scope so one big canvas can't stall 16 GB."""
+    """ArtCraft launcher. Apps open as windows in Vanta's frames: NATIVE (Wayland) by default, or X11 for apps
+    that only speak X (they get their own X server inside a window). Every app runs in its own memory-capped
+    scope so one big canvas can't stall 16 GB."""
     apps = json.load(open(ART)) if os.path.exists(ART) else []
     def save(): json.dump(apps, open(ART, 'w'), indent=1)
     title(cr, x, y, 'ARTCRAFT //'); yy = y + 32
     for a in apps[:10]:
         text(cr, x, yy + 15, a['name'][:26], 10.5, FG); text(cr, x + 190, yy + 15, f"cap {a.get('mem', '8G')}", 9, DIM)
-        button(cr, x + w - 250, yy, 70, 22, 'DRM' if a.get('direct') else 'X11', lambda a=a: (a.update(direct=not a.get('direct')), save()))
+        button(cr, x + w - 250, yy, 70, 22, 'X11' if a.get('x11') else 'NATIVE', lambda a=a: (a.update(x11=not a.get('x11')), save()))
         button(cr, x + w - 174, yy, 80, 22, 'REMOVE', lambda a=a: (apps.remove(a), save()))
-        button(cr, x + w - 88, yy, 88, 22, 'LAUNCH', lambda a=a: outside(a['exec'], a.get('mem', '8G'), a.get('direct')), True, A); yy += 30
+        button(cr, x + w - 88, yy, 88, 22, 'LAUNCH', lambda a=a: outside(a['exec'], a.get('mem', '8G'), a.get('x11')), True, A); yy += 30
     field(cr, x, y + h - 30, w * .3, 'art_name', hint='name'); field(cr, x + w * .31, y + h - 30, w * .42, 'art_exec', hint='command')
     field(cr, x + w * .74, y + h - 30, w * .1, 'art_mem', hint='8G')
     button(cr, x + w * .86, y + h - 30, w * .14, 24, 'ADD', lambda: fields['art_name'] and fields['art_exec'] and (
@@ -286,6 +285,17 @@ def toggle_night():
     elif os.path.exists(CACHE + '/night'): os.remove(CACHE + '/night')
 
 
+class App:
+    """An app window. The compositor draws it inside our centre frame; we draw the frame around it."""
+    def __init__(self, id, title, app): self.id, self.name = id, (title or app or 'app').upper()[:40]
+
+
+def app_view(id): return next((v for v in views if isinstance(v, App) and v.id == id), None)
+
+
+def view_name(i, v): return f'TERMINAL {i + 1}' if isinstance(v, Term) else v.name if isinstance(v, App) else v.upper()
+
+
 def open_term(argv=None):
     global active
     views.append(Term(argv)); active = len(views) - 1
@@ -300,6 +310,7 @@ def open_page(name):
 def close_view():
     global active
     if not views: return
+    if isinstance(views[active], App): return send(t='close', id=views[active].id)   # removed when it is gone
     v = views.pop(active)
     if isinstance(v, Term):
         try: os.kill(v.pid, 15)
@@ -329,17 +340,17 @@ def matches():
     return [i for i in items if t in i[0].lower()][:18]
 
 
-# ---------- outside apps: give the screen away, take it back ----------
-def outside(cmd, mem='8G', direct=False):
+# ---------- apps: they open as windows inside Vanta's frames ----------
+XNAMES = []
+
+
+def outside(cmd, mem='8G', x11=False):
     run = f'systemd-run --user --scope -q -p MemoryMax={mem} {cmd}'
-    status = os.environ.get('XDG_RUNTIME_DIR', '/tmp') + '/vanta-app-status'
-    if os.path.exists(status): os.remove(status)
-    D.close(); SEAT.release()                                         # hand over screen AND input
-    if direct: subprocess.call(run, shell=True)                       # SDL/kmsdrm app draws to DRM itself
-    else: subprocess.call(['startx', HERE + '/xapp', run, '--', 'vt' + os.environ.get('XDG_VTNR', '1'), '-keeptty', '-nolisten', 'tcp'])
-    SEAT.take(); open_display(); refresh()
-    code = read(status).strip()
-    ui['msg'] = f'[APP FAILED: {code}]' if code not in ('', '0') else ''      # details: journalctl -t vanta-app
+    x, y, w, h = frames()[0]                                         # X11 apps: an X screen the size of the frame
+    log = 'systemd-cat -t vanta-app ' if os.path.exists('/run/systemd/journal/stdout') else ''   # app output -> journal
+    bg(f'VANTA_XGEOM={w - 2}x{h - 26} {HERE}/xapp {q(run)}' if x11 else log + run)
+    ui['msg'] = 'STARTING ' + cmd.split()[0].split('/')[-1].upper()
+    if x11: XNAMES.append(cmd.split()[0].split('/')[-1])               # names its Xwayland window
 
 
 # ---------- login (greetd) ----------
@@ -420,10 +431,10 @@ def draw_desktop(cr):
     cr.move_to(22, 282); cr.line_to(22, 762); stroke(cr, C, .5)                         # views rail (left)
     text(cr, 44, 274, 'VIEWS //', 9, A)
     for i, v in enumerate(views[:24]):
-        name = f'{i + 1}  ' + (f'TERMINAL {i + 1}' if isinstance(v, Term) else v.upper())
+        name = f'{i + 1}  ' + view_name(i, v)
         cr.move_to(14, 290 + i * 20); cr.line_to(22, 290 + i * 20); stroke(cr, C, .6)
         text(cr, 44, 294 + i * 20, name, 10.5, A if i == active else DIM)
-        hits.append((40, 280 + i * 20, 180, 18, lambda fx, i=i: globals().update(active=i)))
+        hits.append((40, 280 + i * 20, 180, 18, lambda fx, i=i: (globals().update(active=i), ui.update(appfocus=True))))
     F = frames()
     if not ui['focusmode']: art.connectors(cr, S)
     for i, (x, y, w, h) in enumerate(F): art.brackets(cr, x - 4, y - 4, w + 8, h + 8, A if i == 1 else C)
@@ -439,10 +450,11 @@ def draw_desktop(cr):
             hits.append((x + 10, yy, w - 20, 24, lambda fx, f=f: (f(), ui.update(launcher=False))))
     elif views:
         v = views[active]
-        text(cr, x + 12, y + 16, f'◇ {"TERMINAL " + str(active + 1) if isinstance(v, Term) else v.upper()}   ×', 9.5, FG)
+        text(cr, x + 12, y + 16, f'◇ {view_name(active, v)}   ×', 9.5, FG)
         hits.append((x + w - 30, y, 30, 22, lambda fx: close_view()))
         cr.move_to(x, y + 24); cr.line_to(x + w, y + 24); stroke(cr, C, .25)
-        v.draw(cr, x + 12, y + 30) if isinstance(v, Term) else PAGES[v](cr, x + 14, y + 36, w - 28, h - 50)
+        if isinstance(v, Term): v.draw(cr, x + 12, y + 30)
+        elif isinstance(v, str): PAGES[v](cr, x + 14, y + 36, w - 28, h - 50)
     else:
         for j, s in enumerate(('SUPER+ENTER  terminal', 'SUPER+SPACE  launch', 'SUPER+TAB    next view', 'click the emblem to launch')):
             text(cr, x + w / 2, y + h / 2 - 30 + j * 20, s, 11, DIM, .5, .7)
@@ -470,7 +482,7 @@ def draw_desktop(cr):
     for j, (k, col) in enumerate((('cpu', A), ('mem', C), ('gpu', C))):
         gy = y + 24 + j * (h - 30) / 3
         text(cr, x + w - 180, gy - 6, k.upper(), 8, DIM); graph(cr, x + w - 180, gy, 170, (h - 30) / 3 - 14, hist[k], col)
-    art.bottom(cr, [f'[VIEW_{active + 1}/{len(views)}]', '[VANTA_SHELL // DRM]', f'[NET: {ssid()}]', f'[VOL: {volume()}%]', ui['msg'][:30] or '[OK]'])
+    art.bottom(cr, [f'[VIEW_{active + 1}/{len(views)}]', '[VANTA // GPU]', f'[NET: {ssid()}]', f'[VOL: {volume()}%]', ui['msg'][:30] or '[OK]'])
 
 
 def draw():
@@ -482,21 +494,82 @@ def draw():
 
 
 def present():
-    """Copy the last frame into the hidden framebuffer, add our own pointer, flip. Moving the pointer never re-renders."""
-    m = D.back(); m[:len(buf)] = buf
-    cr = cairo.Context(cairo.ImageSurface.create_for_data(m, cairo.FORMAT_RGB24, W, H, D.pitch))
-    cr.translate(*ptr); cr.scale(K, K); cr.move_to(0, 0); cr.line_to(0, 18); cr.line_to(5, 13); cr.line_to(12, 12); cr.close_path()
-    cr.set_source_rgb(.004, .012, .016); cr.fill_preserve(); stroke(cr, C, 1, 1.4)
-    D.flip(); faulthandler.cancel_dump_traceback_later()
+    """Hand the frame to the compositor (it uploads it to the GPU). One frame in flight: wait for its ack."""
+    if link['busy']: link['again'] = True; return
+    FB[:len(buf)] = buf; send(t='frame'); link['busy'] = True
+    faulthandler.cancel_dump_traceback_later()
+
+
+def send(**msg):
+    LINK.sendall(json.dumps(msg).encode() + b'\n')
+
+
+def placement():
+    """Which app window goes where: the active view's window fills the centre frame below its title bar."""
+    v = views[active] if views else None
+    if not isinstance(v, App) or ui['launcher'] or GREETER: return {'t': 'place', 'wins': [], 'focus': None}
+    x, y, w, h = frames()[0]
+    rect = [round(c * K) for c in (x + 1, y + 25, w - 2, h - 26)]
+    return {'t': 'place', 'wins': [{'id': v.id, 'rect': rect}], 'focus': v.id if ui['appfocus'] else None}
 
 
 def open_display():
-    global D, surf, buf, W, H, K
-    D = seat.Display(SEAT); W, H, K = D.W, D.H, D.W / 1280
-    buf = bytearray(D.pitch * H); surf = cairo.ImageSurface.create_for_data(buf, cairo.FORMAT_RGB24, W, H, D.pitch)
+    global LINK, FB, surf, buf, W, H, K
+    W, H, pitch = (int(os.environ[k]) for k in ('VANTA_W', 'VANTA_H', 'VANTA_PITCH')); K = W / 1280
+    LINK = socket.socket(fileno=int(os.environ['VANTA_LINK'])); LINK.setblocking(True)
+    FB = mmap.mmap(int(os.environ['VANTA_FB']), pitch * H)
+    buf = bytearray(pitch * H); surf = cairo.ImageSurface.create_for_data(buf, cairo.FORMAT_RGB24, W, H, pitch)
 
 
-# ---------- input (from logind via seat.py; never from /dev/input directly) ----------
+link = dict(busy=False, again=False, inbox=b'', placed=None, held=None)
+
+
+def on_message(m):
+    """Everything the compositor tells us."""
+    global active
+    t = m['t']
+    if t == 'ack':
+        link['busy'] = False
+        if link['again']: link['again'] = False; present()
+        return False
+    if t == 'key':
+        key(m['name'], m['text'], set(m['mods']))
+        link['held'] = (m['code'], time.monotonic() + .4, m) if m['repeat'] else None   # key repeat for the HUD
+    elif t == 'keyup':
+        if link['held'] and link['held'][0] == m['code']: link['held'] = None
+    elif t == 'motion':
+        ptr[:] = [m['x'], m['y']]
+        if not drag: return False
+        move_drag(ptr)
+    elif t == 'button':
+        ptr[:] = [m['x'], m['y']]
+        if m['down'] and not start_drag(ptr): click(ptr)
+        elif not m['down'] and drag: end_drag()
+    elif t == 'win':                                     # a new app window: show it in the centre frame
+        title = XNAMES.pop(0) if m['app'] == 'org.freedesktop.Xwayland' and XNAMES else m['title']
+        views.append(App(m['id'], title, m['app'])); active = len(views) - 1
+        ui.update(appfocus=True, launcher=False, msg='')
+    elif t == 'gone':
+        v = app_view(m['id'])
+        if v: i = views.index(v); views.remove(v); active = max(0, min(active - (i < active), len(views) - 1))
+    elif t == 'focus':                                   # the user clicked into an app window, or onto the HUD
+        v = app_view(m['id']) if m['id'] else None
+        if v: active = views.index(v)
+        ui['appfocus'] = bool(v)
+    return True
+
+
+def read_link():
+    data = LINK.recv(1 << 16)
+    if not data: sys.exit(0)                             # compositor gone
+    link['inbox'] += data; changed = False
+    while b'\n' in link['inbox']:
+        line, link['inbox'] = link['inbox'].split(b'\n', 1)
+        changed |= on_message(json.loads(line))
+    return changed
+
+
+# ---------- input (sent by the compositor; nobody reads /dev/input directly) ----------
 def type_into(f, name, text):
     if name == 'BackSpace': fields[f] = fields[f][:-1]
     elif text and text.isprintable(): fields[f] += text
@@ -504,7 +577,6 @@ def type_into(f, name, text):
 
 def key(name, text, mods):
     global active
-    if name.startswith('XF86Switch_VT_'): SEAT.switch_vt(int(name[14:])); return   # Ctrl+Alt+F1..F12
     if name in MEDIA: bg(MEDIA[name]); refresh('vol', 'bright'); return
     enter = name in ('Return', 'KP_Enter')
     if GREETER:
@@ -523,6 +595,7 @@ def key(name, text, mods):
         elif name in ('Tab', 'ISO_Left_Tab') and views: active = (active + 1) % len(views)
         elif low == 'e' and 'Shift' in mods: sys.exit(0)
         elif len(name) == 1 and name in '123456789' and int(name) <= len(views): active = int(name) - 1
+        ui['appfocus'] = True                                # keys follow the view you switch to
         return
     if ui['launcher']:
         m = matches()
@@ -546,7 +619,6 @@ def click(pos):
 
 
 # ---------- main loop ----------
-SEAT = seat.Seat()                                    # screen, keyboard, touchpad via logind (no `video`/`input` group)
 open_display()
 ptr = [W / 2, H / 2]
 if GREETER:
@@ -555,27 +627,23 @@ if GREETER:
 else:
     bg(HERE + '/fixes.sh'); open_term()
 refresh(); sample()
-ticks, dirty, moved, tick_at = 0, True, False, time.monotonic() + 1
+ticks, dirty, tick_at = 0, True, time.monotonic() + 1
 while True:
     terms = {v.fd: v for v in views if isinstance(v, Term)}
-    wait = .02 if SEAT.held else max(0, tick_at - time.monotonic())   # sleep until input, output or the next second
-    for fd in select.select(list(terms) + [SEAT.fileno(), WAKE_R], [], [], wait)[0]:
+    wait = .02 if link['held'] else max(0, tick_at - time.monotonic())   # sleep until input, output or the next second
+    for fd in select.select(list(terms) + [LINK.fileno(), WAKE_R], [], [], wait)[0]:
         if fd == WAKE_R: os.read(WAKE_R, 512); dirty = True
+        elif fd == LINK.fileno(): dirty |= read_link()
         elif fd in terms:
             if not terms[fd].pump(): active = views.index(terms[fd]); close_view()
             dirty = True
-    for ev in SEAT.events():
-        if ev[0] == 'key': key(*ev[1:]); dirty = True
-        elif ev[0] == 'motion':
-            ptr[0], ptr[1] = min(max(0, ptr[0] + ev[1] * K), W - 1), min(max(0, ptr[1] + ev[2] * K), H - 1); moved = True
-            if drag: move_drag(ptr); dirty = True
-        elif ev[0] == 'button':
-            if ev[1] and not start_drag(ptr): click(ptr)
-            elif not ev[1] and drag: end_drag()
-            dirty = True
-    if time.monotonic() >= tick_at:                    # once a second: clock, graphs, session state
+    h = link['held']
+    if h and time.monotonic() >= h[1]:                  # held key: repeat every 35 ms
+        key(h[2]['name'], h[2]['text'], set(h[2]['mods'])); link['held'] = (h[0], time.monotonic() + .035, h[2]); dirty = True
+    if time.monotonic() >= tick_at:                    # once a second: clock, graphs
         tick_at = time.monotonic() + 1; sample(); ticks += 1; dirty = True
-        if SEAT.check(): moved = True                   # back on our VT: show the screen again
         if ticks % 10 == 0 and not GREETER: refresh()
-    if dirty: draw()
-    if dirty or moved: present(); dirty = moved = False
+    if dirty:
+        draw(); present(); dirty = False
+        p = placement()
+        if p != link['placed']: send(**p); link['placed'] = p

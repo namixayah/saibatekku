@@ -1,0 +1,22 @@
+[package]
+name = "vanta"
+version = "0.1.0"
+edition = "2021"
+description = "Vanta compositor: owns the GPU, screen, input and app windows; the Python HUD draws the interface."
+
+[dependencies]
+libc = "0.2"
+memmap2 = "0.9"
+serde_json = "1"
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+
+[dependencies.smithay]
+version = "0.7"
+default-features = false
+features = ["backend_drm", "backend_gbm", "backend_egl", "backend_libinput", "backend_session_libseat",
+            "backend_udev", "backend_winit", "renderer_gl", "wayland_frontend", "desktop"]
+
+[profile.release]
+lto = "thin"
+strip = true

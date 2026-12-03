@@ -9,29 +9,44 @@ Bootloader, boot splash, login, desktop, terminal and every settings page share 
 
 | Part | File | What it does |
 |---|---|---|
-| Shell | `lib/shell.py` | **The whole desktop in one program**, drawn straight to the screen. HUD, terminals, launcher, quick settings, every settings page, and the login screen (`--greeter`). |
+| Compositor | `comp/` (Rust, Smithay) | Owns the screen and input. Draws everything on the GPU and runs apps (Firefox, etc.) as Wayland windows **inside Vanta's frames**. |
+| Shell | `lib/shell.py` | The HUD: terminals, launcher, quick settings, every settings page, and the login screen (`--greeter`). Tells the compositor where each app goes. |
 | Artwork | `lib/art.py` | Ruler, emblem, orbit, crosshair frames and connectors. Used live by the shell and to render the boot images. |
 | Boot | `boot/grub`, `boot/plymouth` | GRUB theme and Plymouth splash. Same artwork, so boot → splash → login → desktop is one picture. |
 | Audio | `bin/vanta-audio-fix` | Fixes for Intel Core Ultra Series 2 audio (see below). |
 | UCalgary | `lib/fixes.sh`, `fixes.d/` | Corrections layer: each fix is a script that runs at login and can be switched off on the UCalgary page. |
-| Outside apps | `lib/xapp`, `lib/wm.py` | Temporary X server for apps that need one (browsers, Krita…). Only runs while that app is open. |
+| X11-only apps | `lib/xapp`, `lib/wm.py` | A private Xwayland for apps with no Wayland support. It shows up as one window in a frame and exits with the app. |
 
-## No X11, no Wayland
+## How it fits together
 
-The kernel drives the screen itself through **DRM/KMS**, and the keyboard and touchpad through evdev.
-`shell.py` draws every frame with cairo into two plain framebuffers it gets from the kernel (DRM "dumb buffers") and flips between them. There is no SDL, EGL, X11 or Wayland between Vanta and the panel.
+```
+ panel + GPU (DRM/KMS)    keyboard / touchpad (libinput)
+          ▲                          │
+          │   vanta (Rust compositor, Wayland)
+          │     ├─ HUD layer  ◄── shared memory ── shell.py (cairo)
+          │     └─ app windows ◄── Wayland ─────── Firefox, Krita, foot…
+```
 
-**Secure input (no keylogging hole).** Vanta does *not* put you in the `input` group, which would let any program you run read every keystroke from `/dev/input`. Instead `seat.py` makes the shell the controller of its login session and asks logind for each keyboard and touchpad (`TakeDevice`). logind hands those devices only to the controller of the session that is active on screen, and revokes them the moment it isn't (switching TTY or user). libinput decodes the devices and xkbcommon applies your keyboard layout (`XKB_DEFAULT_LAYOUT`, default `us`). Other programs, including the terminals inside Vanta, only get the keys Vanta passes to them. The screen is opened the same way: logind opens the GPU for Vanta and only lets it drive the display while its session is active, so the `video` group isn't needed either.
-There is no display server between Vanta and the kernel. Because Vanta draws every pixel, the layout isn't fixed:
+- **`vanta`** is a small Wayland compositor. It opens the GPU, the panel and the input devices, composites with OpenGL ES on the Intel Arc GPU, and flips on vblank.
+- **`shell.py`** draws the HUD with cairo into a shared-memory buffer, and the compositor shows it as one GPU texture over the apps. The two talk over a socket: the shell sends "put app 2 in this rectangle, give it focus", and the compositor sends keys, clicks and window titles.
+- **Apps** are ordinary Wayland clients. Firefox, GTK, Qt, SDL and Electron apps are pointed at Wayland automatically, so they draw on the GPU with no X server, and Vanta's frame is their window border. Apps that only speak X11 (ArtCraft toggle **X11**) get a private Xwayland inside a frame.
+- **Keys:** Super+anything always goes to Vanta. Other keys go to the app in the focused frame, or to the HUD when no app has focus (terminals, settings, login).
 
-- **Adjustable frames:** drag a frame's top edge to move it, and its bottom-right corner to resize it. Frames snap to an 8 px grid and are remembered per user. Super+R resets the layout.
-- **Focus mode:** Super+F expands the active frame across the HUD. The terminal grid resizes to fit.
-- **Night light** tints the whole frame. No gamma API is needed, since Vanta owns every pixel.
+**Secure input (no keylogging hole).** Vanta does *not* put you in the `input` or `video` group, which would let any program you run read every keystroke from `/dev/input`. The compositor asks logind (through libseat) for the GPU, keyboard and touchpad. logind gives them only to the session that is on screen and takes them back the moment it isn't (switching TTY or user). Apps only get the keys Vanta passes to the window that has focus, the normal Wayland rule.
 
-**Outside apps.** Programs written for X11 or Wayland can't draw to the screen on their own.
-When you launch one, Vanta hands over the screen and starts a temporary X server running just that app, then takes the screen back when the app closes.
-ArtCraft apps marked **DRM** (SDL/kmsdrm programs) take the screen directly with no X at all.
+**Adjustable frames:** drag a frame's top edge to move it, and its bottom-right corner to resize it; apps inside resize with it. Frames snap to an 8 px grid and are remembered per user. Super+R resets the layout. Super+F expands the active frame across the HUD.
+
 Every ArtCraft app runs in its own memory-capped scope, so one big canvas can't freeze 16 GB.
+
+### Try it without rebooting
+
+On any Linux desktop (X11 or Wayland), after building with `cargo build --release --manifest-path comp/Cargo.toml`:
+
+```bash
+VANTA_HUD=lib/shell.py VANTA_SIZE=1280x800 comp/target/release/vanta --nested
+```
+
+Add `--greeter` to see the login screen. Vanta runs in a window; apps you start from its terminals open inside it.
 
 ## Install (Arch Linux base)
 
@@ -41,7 +56,7 @@ On an existing Arch install, from this folder:
 sudo ./install.sh
 ```
 
-This installs the packages, sets the boot theme and splash, applies the audio fixes, removes your user and the greeter from the `input` and `video` groups if they were in them (logind gives the active session the screen and keyboard instead), and enables `greetd`, NetworkManager, Bluetooth and power profiles. Reboot afterwards.
+This installs the packages, builds the compositor (a few minutes the first time), sets the boot theme and splash, applies the audio fixes, removes your user and the greeter from the `input` and `video` groups if they were in them (logind gives the active session the screen and keyboard instead), and enables `greetd`, NetworkManager, Bluetooth and power profiles. Reboot afterwards.
 
 ### Install with archinstall (from the Arch ISO)
 
@@ -79,20 +94,20 @@ exit
 reboot
 ```
 
-Either way, `install.sh` runs as root inside the new system, so no `sudo` is needed. To update later, run `git -C /opt/vanta pull` and then `sudo /opt/vanta/install.sh`.
+Either way, `install.sh` runs as root inside the new system, so no `sudo` is needed. To update later, run `git -C /opt/vanta pull` and then `sudo /opt/vanta/install.sh` (it rebuilds the compositor).
 
 ## Keys
 
-Ctrl+Alt+F1–F12 switch text consoles as usual (Vanta passes them to logind, since the kernel ignores them while Vanta owns the screen).
+Ctrl+Alt+F1–F12 switch text consoles as usual (Vanta passes them to logind, since the kernel ignores them while Vanta owns the screen). Keys without Super go to the app in the focused frame.
 
 | Keys | Action |
 |---|---|
 | Super+Enter | new terminal |
 | Super+Space (or click the emblem) | launcher: apps, settings pages, commands |
-| Super+Tab / Super+1–9 | switch view |
+| Super+Tab / Super+1–9 | switch view (terminals and apps) |
 | Super+F | focus mode |
 | Super+R | reset frame layout |
-| Super+Q | close view |
+| Super+Q | close view (asks the app to close) |
 | Super+Shift+E | log out |
 | Volume / brightness / mute keys | work as labelled |
 
@@ -118,6 +133,7 @@ Use `vanta-audio-fix status` and `vanta-audio-fix test` to check.
 
 - **Vanta can't start the login screen:** greetd falls back to a plain text login, so you can still sign in.
 - **The desktop fails after you log in:** you get a normal shell instead of a dead screen.
-- **The screen freezes:** Vanta gives up after 40 seconds, logs where it was stuck, and the fallback takes over.
+- **The shell freezes or crashes:** the compositor exits with it, and the fallback takes over. A hung shell gives up after 40 seconds and logs where it was stuck.
+- **An app misbehaves in Wayland mode:** set its ArtCraft toggle to **X11**, which runs it in its own Xwayland instead.
 - **Logs:** Vanta's messages go to the journal, never onto the screen. Read them with `journalctl -t vanta -b`.
 - **Another console:** press Ctrl+Alt+F2 to get a text login on a different console at any time.

@@ -1,6 +1,6 @@
 #!/bin/sh
-# Started by greetd after login. Vanta owns this VT's screen directly through DRM/KMS; its output goes
+# Started by greetd after login. The Vanta compositor drives this VT's screen on the GPU (DRM/KMS) and runs the shell; its output goes
 # to the journal (journalctl -t vanta). If it can't start, you get a normal shell instead of a dead screen.
-systemd-cat -t vanta /usr/lib/vanta/shell.py && exit
+systemd-cat -t vanta /usr/bin/vanta && exit
 echo "Vanta could not start. See: journalctl -t vanta -b"
 exec "${SHELL:-/bin/bash}" -l

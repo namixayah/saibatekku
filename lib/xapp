@@ -1,15 +1,18 @@
 #!/bin/sh
-# Temporary X server for ONE outside app (browser, Krita...). Started by vanta-shell, which has handed
-# over the screen. X lives exactly as long as the app: when this script ends, X ends and Vanta takes
-# the screen back. The app's output goes to the journal (journalctl -t vanta-app).
-export GDK_SCALE=2 GDK_DPI_SCALE=0.5 QT_SCALE_FACTOR=2 XCURSOR_SIZE=48 _JAVA_OPTIONS='-Dsun.java2d.uiScale=2'
-export MOZ_ENABLE_WAYLAND=0                 # no Wayland here: keep Firefox on this X server
-R=${XDG_RUNTIME_DIR:-/tmp}
-printf 'Xft.dpi: 192\nXcursor.size: 48\n' | xrdb -merge
+# An X11-only app (no Wayland support) inside Vanta: it gets its own X server, a rootful Xwayland,
+# which shows up as one window in a Vanta frame (sized by VANTA_XGEOM, the frame size in logical px).
+# Everything ends when the app ends. The app's output goes to the journal (journalctl -t vanta-app).
+n=10; while [ -e /tmp/.X11-unix/X$n ] || [ -e /tmp/.X$n-lock ]; do n=$((n+1)); done
+Xwayland :$n -geometry "${VANTA_XGEOM:-1280x760}" -noreset & xw=$!
+export DISPLAY=:$n
+unset WAYLAND_DISPLAY SDL_VIDEODRIVER MOZ_ENABLE_WAYLAND QT_QPA_PLATFORM ELECTRON_OZONE_PLATFORM_HINT
+for _ in $(seq 50); do [ -e /tmp/.X11-unix/X$n ] && break; sleep .1; done
 xsetroot -solid '#010304' -cursor_name left_ptr
+R=${XDG_RUNTIME_DIR:-/tmp}/vanta-wins-$n
 VANTA_SINGLE=1 /usr/lib/vanta/wm.py & wm=$!
-systemd-cat -t vanta-app sh -c "$1"; echo $? > "$R/vanta-app-status"
+[ -S /run/systemd/journal/stdout ] && log="systemd-cat -t vanta-app"     # log to the journal when it runs
+$log sh -c "$1"
 # Some launchers fork and exit at once (the real app keeps running): stay while it still has windows.
 sleep 1
-while kill -0 $wm 2>/dev/null && [ "$(cat "$R/vanta-wins" 2>/dev/null || echo 0)" != 0 ]; do sleep 1; done
-kill $wm 2>/dev/null
+while kill -0 $wm 2>/dev/null && [ "$(cat "$R" 2>/dev/null || echo 0)" != 0 ]; do sleep 1; done
+kill $wm $xw 2>/dev/null

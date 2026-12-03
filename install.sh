@@ -8,24 +8,30 @@ cd "$(dirname "$(readlink -f "$0")")"
 echo ">> packages"
 pacman -S --needed --noconfirm \
   linux linux-firmware mesa vulkan-intel intel-media-driver \
-  libdrm libinput libxkbcommon python python-cairo python-dbus ttf-jetbrains-mono \
+  libinput libxkbcommon seatd python python-cairo ttf-jetbrains-mono \
   greetd networkmanager bluez bluez-utils brightnessctl power-profiles-daemon plymouth \
-  xorg-server xorg-xinit xorg-xrdb xorg-xsetroot xf86-input-libinput python-xlib   # X only for outside apps, on demand
+  xorg-xwayland xorg-xsetroot python-xlib \
+  pkgconf   # Xwayland: only for X11-only apps, on demand
+command -v cargo >/dev/null || pacman -S --needed --noconfirm rust   # builds the compositor (skip if rustup is there)
 
 # pyte (terminal emulation): from the repos if packaged, else from PyPI
 pacman -S --needed --noconfirm python-pyte 2>/dev/null ||
   { pacman -S --needed --noconfirm python-pip && pip install --break-system-packages pyte; }
 
+echo ">> compositor (Rust; the first build takes a few minutes)"
+cargo build --release --locked --manifest-path comp/Cargo.toml
+install -m755 comp/target/release/vanta /usr/bin/vanta
+
 echo ">> vanta files"
 install -d /usr/lib/vanta /usr/share/vanta/fixes.d
-install -m755 lib/*.py lib/session lib/xapp lib/fixes.sh /usr/lib/vanta/
+rm -f /usr/lib/vanta/seat.py /etc/X11/xorg.conf.d/20-vanta.conf   # left over from older Vanta versions
+install -m755 lib/shell.py lib/art.py lib/wm.py lib/session lib/xapp lib/fixes.sh /usr/lib/vanta/
 install -m755 fixes.d/*.sh /usr/share/vanta/fixes.d/
 install -m755 bin/vanta-audio-fix /usr/local/bin/
-install -Dm644 conf/20-vanta.conf /etc/X11/xorg.conf.d/20-vanta.conf
 install -Dm644 conf/greetd.toml /etc/greetd/config.toml
 getent passwd greeter >/dev/null || useradd -r -M -s /usr/bin/nologin greeter
-# No `input` or `video` groups: logind grants the screen to the active session and hands keyboard and
-# touchpad fds only to Vanta (the session controller). Undo the group grant from older Vanta versions:
+# No `input` or `video` groups: logind grants the GPU, keyboard and touchpad to the compositor of the
+# session on screen only (through libseat). Undo the group grant from older Vanta versions:
 gpasswd -d greeter video 2>/dev/null || true
 for u in greeter ${SUDO_USER:-}; do gpasswd -d "$u" input 2>/dev/null || true; done
 

@@ -1,0 +1,8 @@
+[Plymouth Theme]
+Name=Vanta
+Description=Vanta boot splash
+ModuleName=script
+
+[script]
+ImageDir=/usr/share/plymouth/themes/vanta
+ScriptFile=/usr/share/plymouth/themes/vanta/vanta.script

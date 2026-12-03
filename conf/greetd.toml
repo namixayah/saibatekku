@@ -1,0 +1,7 @@
+# Login: greetd starts the Vanta greeter in its own X server on VT 1.
+[terminal]
+vt = 1
+
+[default_session]
+command = "sh -c 'exec xinit /usr/lib/vanta/greeter.py -- :0 vt1 -keeptty -nolisten tcp'"
+user = "greeter"

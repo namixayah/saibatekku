@@ -1,0 +1,60 @@
+#!/bin/bash
+# Audio fixes for Intel Core Ultra Series 2 (Lunar Lake 200V / Arrow Lake 200H) on the Dell 14 Plus.
+# These machines route the speakers and mics through the SOF DSP and SoundWire codecs (rt722 / rt1320),
+# which need recent firmware, topology files and UCM profiles. Without them you get "Dummy Output".
+#
+#   vanta-audio-fix sof      default: SOF driver + firmware/UCM + no-idle-pop rules   (run as root)
+#   vanta-audio-fix legacy   fallback: HDA legacy driver, if SOF gives no sound          (run as root)
+#   vanta-audio-fix status   what the kernel found
+#   vanta-audio-fix test     play a test sound on the speakers
+set -e
+mode=${1:-sof}
+
+status() {
+  echo "kernel   $(uname -r)"
+  echo "driver   $(cat /etc/modprobe.d/vanta-audio.conf 2>/dev/null | grep -o 'dsp_driver=[0-9]' || echo 'auto')"
+  echo "topology $(ls /lib/firmware/intel/sof-ipc4-tplg/ 2>/dev/null | grep -E 'lnl|arl|ptl' | head -3 | tr '\n' ' ')"
+  echo; aplay -l 2>/dev/null || true
+  echo; wpctl status 2>/dev/null | sed -n '/Audio/,/Video/p' | head -25
+  echo; journalctl -k -b --no-pager 2>/dev/null | grep -iE 'sof|soundwire|rt7[0-9]+|rt13|cs35|tplg|dsp' | tail -15
+}
+case $mode in
+  status) status; exit ;;
+  test)   speaker-test -c2 -t wav -l1; exit ;;
+  sof)    drv=3 ;;    # SOF: needed for SoundWire speakers on Series 2
+  legacy) drv=1 ;;    # HDA legacy: workaround when the SOF topology ABI doesn't match the kernel
+  *) sed -n '2,12p' "$0"; exit 1 ;;
+esac
+[ "$EUID" -eq 0 ] || exec sudo "$0" "$@"
+
+# 1. Firmware, topology and UCM profiles. These packages move fast; old ones = no speakers.
+pacman -S --needed --noconfirm linux-firmware sof-firmware alsa-ucm-conf alsa-utils \
+  pipewire pipewire-alsa pipewire-pulse wireplumber libpulse
+
+# 2. Kernel: Series 2 SoundWire audio needs 6.12 or newer.
+if [ "$(printf '%s\n6.12\n' "$(uname -r | cut -d- -f1)" | sort -V | head -1)" != 6.12 ]; then
+  echo "!! kernel $(uname -r) is older than 6.12; install a current 'linux' kernel first"
+fi
+
+# 3. Driver choice + stop the codec powering down between sounds (the cause of pops and static).
+cat > /etc/modprobe.d/vanta-audio.conf <<EOF
+options snd-intel-dspcfg dsp_driver=$drv
+options snd_hda_intel power_save=0 power_save_controller=N
+EOF
+
+# 4. PipeWire: never suspend outputs (no first-second cut-off / crackle), safe 48 kHz clock.
+mkdir -p /etc/wireplumber/wireplumber.conf.d /etc/pipewire/pipewire.conf.d
+cat > /etc/wireplumber/wireplumber.conf.d/51-vanta-audio.conf <<'EOF'
+monitor.alsa.rules = [
+  { matches = [ { node.name = "~alsa_output.*" }, { node.name = "~alsa_input.*" } ]
+    actions = { update-props = { session.suspend-timeout-seconds = 0 } } }
+]
+EOF
+cat > /etc/pipewire/pipewire.conf.d/51-vanta-clock.conf <<'EOF'
+context.properties = { default.clock.rate = 48000  default.clock.allowed-rates = [ 44100 48000 ] }
+EOF
+
+# 5. Rebuild the initramfs so the module options apply from early boot.
+mkinitcpio -P >/dev/null
+echo "Audio fixes applied (dsp_driver=$drv). Reboot, then run: vanta-audio-fix test"
+echo "No sound after reboot? Run 'vanta-audio-fix legacy' and reboot again."

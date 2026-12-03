@@ -1,0 +1,3 @@
+#!/bin/sh
+# Started by greetd after login: one X server on this VT, running the Vanta session.
+exec startx /usr/lib/vanta/xsession -- vt"${XDG_VTNR:-1}" -keeptty -nolisten tcp

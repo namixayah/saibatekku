@@ -1,0 +1,19 @@
+# Vanta splash: the boot art, full screen, with a cyan progress line and a password prompt for encrypted disks.
+Window.SetBackgroundTopColor(0.004, 0.012, 0.016);
+Window.SetBackgroundBottomColor(0.004, 0.012, 0.016);
+W = Window.GetWidth(); H = Window.GetHeight();
+Sprite(Image("splash.png").Scale(W, H)).SetZ(-10);
+bar = Image("bar.png"); line = Sprite(); line.SetPosition(W * 0.36, H * 0.6, 10);
+fun progress(duration, p) { line.SetImage(bar.Scale(W * 0.28 * p + 1, 4)); }
+Plymouth.SetBootProgressFunction(progress);
+
+prompt = Sprite(); dots = Sprite();
+fun ask(text, bullets) {
+  prompt.SetImage(Image.Text(text, 0.56, 0.66, 0.71)); prompt.SetPosition(W * 0.36, H * 0.64, 10);
+  s = ""; for (i = 0; i < bullets; i++) s = s + "•";
+  dots.SetImage(Image.Text(s, 0.31, 0.84, 0.94)); dots.SetPosition(W * 0.36, H * 0.67, 10);
+}
+fun normal() { prompt.SetOpacity(0); dots.SetOpacity(0); }
+fun password(text, bullets) { prompt.SetOpacity(1); dots.SetOpacity(1); ask(text, bullets); }
+Plymouth.SetDisplayPasswordFunction(password);
+Plymouth.SetDisplayNormalFunction(normal);

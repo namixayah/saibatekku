@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
-"""vanta-wm: a tiny X11 window manager. New windows snap into the HUD's three frames.
+"""vanta-wm: tiny X11 window manager, used only inside the temporary X server Vanta starts for
+outside apps (VANTA_SINGLE=1: every window fills the screen; exits when the last one closes).
 
 Super+Enter terminal · Super+Space launcher · Super+A quick settings · Super+Q close
 Super+F fullscreen · Super+Tab rotate frames · Super+1/2/3 workspaces · Super+Shift+E log out
@@ -11,7 +12,9 @@ import art
 
 d = display.Display(); d.set_error_handler(lambda *a: None)
 root = d.screen().root; W, H = d.screen().width_in_pixels, d.screen().height_in_pixels
-SLOTS, BW, FOCUS, IDLE = art.slots(W, H), 2, 0x4FD6F0, 0x16343D
+SINGLE = os.environ.get('VANTA_SINGLE') == '1'
+SLOTS, BW, FOCUS, IDLE = ([(0, 0, W, H)] if SINGLE else art.slots(W, H)), (0 if SINGLE else 2), 0x4FD6F0, 0x16343D
+seen = False
 atom = d.intern_atom
 PROTOS, DELETE, WTYPE = atom('WM_PROTOCOLS'), atom('WM_DELETE_WINDOW'), atom('_NET_WM_WINDOW_TYPE')
 DESKTOP = atom('_NET_WM_WINDOW_TYPE_DESKTOP')
@@ -115,7 +118,7 @@ while True:
             if k == 'desktop':
                 w.configure(x=0, y=0, width=W, height=H, stack_mode=X.Below); w.map(); continue
             w.change_attributes(event_mask=X.EnterWindowMask, border_pixel=IDLE)
-            if k == 'tile': ws[cur].insert(0, w); layout()
+            if k == 'tile': ws[cur].insert(0, w); layout(); seen = True
             w.map(); focus(w, True)
         elif e.type == X.ConfigureRequest:
             if e.window in ws[cur]: layout(); continue          # tiles keep their frame
@@ -128,6 +131,7 @@ while True:
             ignore[e.window.id] -= 1
         elif e.type in (X.UnmapNotify, X.DestroyNotify):
             forget(e.window)
+            if SINGLE and seen and not any(ws): sys.exit(0)   # app closed: back to Vanta
         elif e.type == X.KeyPress:
             fn = BIND.get((e.detail, e.state & (X.Mod4Mask | X.ShiftMask | X.ControlMask | X.Mod1Mask)))
             if fn: fn()

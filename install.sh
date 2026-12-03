@@ -8,21 +8,24 @@ cd "$(dirname "$(readlink -f "$0")")"
 echo ">> packages"
 pacman -S --needed --noconfirm \
   linux linux-firmware mesa vulkan-intel intel-media-driver \
-  xorg-server xorg-xinit xorg-xrdb xorg-xsetroot xorg-xset xorg-xrandr xf86-input-libinput \
-  python python-xlib python-gobject python-cairo gtk3 vte3 ttf-jetbrains-mono \
-  greetd networkmanager bluez bluez-utils brightnessctl power-profiles-daemon plymouth
+  sdl2 python python-pygame python-cairo ttf-jetbrains-mono \
+  greetd networkmanager bluez bluez-utils brightnessctl power-profiles-daemon plymouth \
+  xorg-server xorg-xinit xorg-xrdb xorg-xsetroot python-xlib   # X only for outside apps, on demand
+
+# pyte (terminal emulation): from the repos if packaged, else from PyPI
+pacman -S --needed --noconfirm python-pyte 2>/dev/null || pip install --break-system-packages pyte
 
 echo ">> vanta files"
 install -d /usr/lib/vanta /usr/share/vanta/fixes.d
-install -m755 lib/*.py lib/session lib/xsession lib/fixes.sh /usr/lib/vanta/
-install -m644 lib/style.css /usr/lib/vanta/
+install -m755 lib/*.py lib/session lib/xapp lib/fixes.sh /usr/lib/vanta/
 install -m755 fixes.d/*.sh /usr/share/vanta/fixes.d/
 install -m755 bin/vanta-audio-fix /usr/local/bin/
-ln -sf /usr/lib/vanta/term.py /usr/local/bin/vanta-term
-ln -sf /usr/lib/vanta/panel.py /usr/local/bin/vanta-panel
 install -Dm644 conf/20-vanta.conf /etc/X11/xorg.conf.d/20-vanta.conf
 install -Dm644 conf/greetd.toml /etc/greetd/config.toml
-getent passwd greeter >/dev/null || useradd -r -M -G video -s /usr/bin/nologin greeter
+getent passwd greeter >/dev/null || useradd -r -M -s /usr/bin/nologin greeter
+# Drawing straight to DRM/KMS and reading the keyboard/touchpad without a display server needs these groups.
+usermod -aG video,input greeter
+[ -n "$SUDO_USER" ] && usermod -aG video,input "$SUDO_USER"
 
 echo ">> boot splash (same art as the login screen)"
 P=/usr/share/plymouth/themes/vanta; install -d $P

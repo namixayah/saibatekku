@@ -9,24 +9,27 @@ Bootloader, boot splash, login, desktop, terminal and every settings page share 
 
 | Part | File | What it does |
 |---|---|---|
-| Artwork | `lib/art.py` | The ruler, emblem, orbit, crosshair frames and connectors. Draws the HUD live and renders the boot images. |
-| Window manager | `lib/wm.py` | Small X11 window manager. New windows snap into the three HUD frames. |
-| Desktop | `lib/hud.py` | The HUD behind all windows, showing live CPU, memory, Arc GPU, Wi‑Fi, Bluetooth, volume, battery and logs. |
-| Panel | `lib/panel.py` | Launcher, quick settings, Wi‑Fi, Bluetooth, audio, display, power, ArtCraft and UCalgary pages. |
-| Terminal | `lib/term.py` | VTE terminal in the Vanta colours. |
-| Login | `lib/greeter.py` | greetd login screen using the same artwork as the boot screens. |
-| Boot | `boot/grub`, `boot/plymouth` | GRUB theme and Plymouth splash, with backgrounds rendered by `art.py`. |
+| Shell | `lib/shell.py` | **The whole desktop in one program**, drawn straight to the screen. HUD, terminals, launcher, quick settings, every settings page, and the login screen (`--greeter`). |
+| Artwork | `lib/art.py` | Ruler, emblem, orbit, crosshair frames and connectors. Used live by the shell and to render the boot images. |
+| Boot | `boot/grub`, `boot/plymouth` | GRUB theme and Plymouth splash. Same artwork, so boot → splash → login → desktop is one picture. |
 | Audio | `bin/vanta-audio-fix` | Fixes for Intel Core Ultra Series 2 audio (see below). |
-| UCalgary | `lib/fixes.sh`, `fixes.d/` | Corrections layer: each fix is a script that runs at login and can be switched off in the panel. |
+| UCalgary | `lib/fixes.sh`, `fixes.d/` | Corrections layer: each fix is a script that runs at login and can be switched off on the UCalgary page. |
+| Outside apps | `lib/xapp`, `lib/wm.py` | Temporary X server for apps that need one (browsers, Krita…). Only runs while that app is open. |
 
-The desktop itself is about 700 lines of Python; everything including configs and scripts is about 950 lines.
+## No X11, no Wayland
 
-## Why X11, not Wayland
+The kernel drives the screen itself through **DRM/KMS**, and the keyboard and touchpad through evdev.
+`shell.py` uses SDL's `kmsdrm` backend (via pygame) to draw straight to that screen with cairo, and reads input directly.
+There is no display server between Vanta and the kernel. Because Vanta draws every pixel, the layout isn't fixed:
 
-Apps need either Wayland or X11 to show windows, so one of them has to be there.
-Running on X11 means no Wayland compositor, no niri and no waybar: the window manager is ~140 lines of our own Python.
-The design is opaque panels on black, so no compositor is needed for transparency either. The Intel Arc runs through
-Xorg's built-in `modesetting` driver with glamor acceleration.
+- **Adjustable frames:** drag a frame's top edge to move it, and its bottom-right corner to resize it. Frames snap to an 8 px grid and are remembered per user. Super+R resets the layout.
+- **Focus mode:** Super+F expands the active frame across the HUD. The terminal grid resizes to fit.
+- **Night light** tints the whole frame. No gamma API is needed, since Vanta owns every pixel.
+
+**Outside apps.** Programs written for X11 or Wayland can't draw to the screen on their own.
+When you launch one, Vanta hands over the screen and starts a temporary X server running just that app, then takes the screen back when the app closes.
+ArtCraft apps marked **DRM** (SDL/kmsdrm programs) take the screen directly with no X at all.
+Every ArtCraft app runs in its own memory-capped scope, so one big canvas can't freeze 16 GB.
 
 ## Install (Arch Linux base)
 
@@ -34,25 +37,24 @@ Xorg's built-in `modesetting` driver with glamor acceleration.
 sudo ./install.sh
 ```
 
-This installs the packages, sets the boot theme and splash, applies the audio fixes and enables `greetd`, NetworkManager, Bluetooth and power profiles. Reboot afterwards.
+This installs the packages, sets the boot theme and splash, applies the audio fixes, adds your user to the `video` and `input` groups (needed to use the screen and keyboard without a display server), and enables `greetd`, NetworkManager, Bluetooth and power profiles. Reboot afterwards.
 
 ## Keys
 
 | Keys | Action |
 |---|---|
-| Super+Enter | terminal |
-| Super+Space | launcher |
-| Super+A | quick settings |
-| Super+Q | close window |
-| Super+F | fullscreen |
-| Super+Tab | rotate windows through the frames |
-| Super+1 / 2 / 3 | workspaces |
+| Super+Enter | new terminal |
+| Super+Space (or click the emblem) | launcher: apps, settings pages, commands |
+| Super+Tab / Super+1–9 | switch view |
+| Super+F | focus mode |
+| Super+R | reset frame layout |
+| Super+Q | close view |
 | Super+Shift+E | log out |
 | Volume / brightness / mute keys | work as labelled |
 
 ## Audio on Intel Core Ultra Series 2
 
-`vanta-audio-fix` (run by the installer, or from Panel → Audio):
+`vanta-audio-fix` (run by the installer, or from the Audio page):
 
 1. Installs current `linux-firmware`, `sof-firmware` and `alsa-ucm-conf`. Series 2 speakers sit behind the SOF DSP and SoundWire codecs, and older versions of these packages give "Dummy Output".
 2. Warns if the kernel is older than 6.12.
@@ -65,5 +67,5 @@ Use `vanta-audio-fix status` and `vanta-audio-fix test` to check.
 
 ## ArtCraft and UCalgary
 
-- **ArtCraft:** add apps in Panel → ArtCraft. Each one launches in its own memory-capped scope (default 8 GB), so one big canvas can't freeze the laptop.
+- **ArtCraft:** add apps on the ArtCraft page (Super+Space → ARTCRAFT). Each one launches in its own memory-capped scope (default 8 GB), so one big canvas can't freeze the laptop.
 - **UCalgary:** put corrections in `~/.config/vanta/fixes.d/` as executable scripts. They run at every login and show ok / fail / off in the panel. The eduroam fix creates the campus Wi‑Fi profile from your UCID.
